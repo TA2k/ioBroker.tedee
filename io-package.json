@@ -2,8 +2,21 @@
   "common": {
     "tier": 2,
     "name": "tedee",
-    "version": "1.0.4",
+    "version": "1.0.5",
     "news": {
+      "1.0.5": {
+        "en": "Device names for Tedee Dry Contact and Door Sensor (device types 6 and 8)\n@iobroker/testing updated to 6.3.4",
+        "de": "Gerätenamen für Tedee Dry Contact und Door Sensor (Typ 6 und 8)\n@iobroker /test auf 6.3.4 aktualisiert",
+        "ru": "Названия устройств для датчика сухого контакта и двери Tedee (типы устройств 6 и 8)\n@iobroker /тестирование обновлено до 6.3.4",
+        "pt": "Nomes de dispositivos para Tedee Dry Contact and Door Sensor (tipos 6 e 8)\n@iobroker /testing atualizado para 6.3.4",
+        "nl": "Apparaatnamen voor Tedee Dry Contact en Deursensor (apparaattypes 6 en 8)\n@iobroker /testing bijgewerkt naar 6.3.4",
+        "fr": "Noms des appareils Tedee Dry Contact and Door Sensor (types 6 et 8)\n@iobroker /testing mis à jour en 6.3.4",
+        "it": "Nomi dei dispositivi Tedee Dry Contact e Door Sensor (tipi 6 e 8)\n@iobroker /test aggiornato al 6.3.4",
+        "es": "Nombres de dispositivos para sensor Tedee Dry Contact y Door (tipos 6 y 8)\n@iobroker /testing actualizado a 6.3.4",
+        "pl": "Nazwy urządzeń Tedee Dry Contact and Door Sensor (typy urządzeń 6 i 8)\n@iobroker /testing zaktualizowano do wersji 6.3.4",
+        "uk": "Назви пристроїв для сухого контакту та датчика дверей Tedee (типи пристроїв 6 та 8)\n@iobroker /тестування оновлено до 6.3.4",
+        "zh-cn": "Tedee 干式接触式和门传感器（设备类型 6 和 8）的设备名称\n@iobroker /testing 已更新至 6.3.4"
+      },
       "1.0.4": {
         "en": "Added the message \"help\": a description of all messages for AI agents (e.g. pi-agent), and common.supportedMessages.help\nFix: lock and unlock are repeated when the busy bridge resets the connection (Bridge API 1.20)\nFirmware version and other bridge data are updated after a restart of the bridge (e.g. firmware update) and every hour\nA rejected API token right after a restart of the bridge is no longer reported; a wrong token gets a clear message",
         "de": "Nachricht „help“ hinzugefügt: Beschreibung aller Nachrichten für KI-Agenten (z. B. pi-agent) und common.supportedMessages.help\nFix: Verriegeln und Entriegeln werden wiederholt, wenn die beschäftigte Bridge die Verbindung abbricht (Bridge API 1.20)\nFirmware-Version und weitere Daten der Bridge werden nach einem Neustart der Bridge (z. B. Firmware-Update) und stündlich aktualisiert\nEin abgelehnter API-Token direkt nach einem Neustart der Bridge wird nicht mehr gemeldet; ein falscher Token erhält eine klare Meldung",
@@ -81,19 +94,6 @@
         "pl": "Poprawka: polecenia blokady zarejestrowały pusty wiersz `\"\"`, teraz `Blokada poleceń wysłana do blokady `\n`LastAction.source` 18 = polecenie za pośrednictwem lokalnego interfejsu API Bridge (np. ioBroker), 20 = automatyczne ciągnięcie po takim poleceniu\n`LastAction` pokazuje również blokady, odblokowania i ciągnięcia ręcznie (źródło 0), źródło 1 jest teraz tylko „Przycisk”",
         "uk": "Виправлено: команди блокування реєстрували порожній рядок `\"\"`, тепер `Блокування команд відправлено до блокування `\n`lastAction.source` 18 = команда через локальний API Bridge (наприклад, IObroker), 20 = автоматичне витягування після такої команди\n`LastAction` також показує блокування, розблокування та витягування вручну (джерело 0), джерело 1 тепер лише «Кнопка»",
         "zh-cn": "修复：锁定命令记录了一个空行 “”，现在 “命令锁定已发送到锁定”\n`lastAction.Source` 18 = 通过本地 Bridge API（例如 IOBroker）执行命令，20 = 在这样的命令之后自动拉出\n`lastAction` 还显示手动锁定、解锁和拉动（来源 0），来源 1 现在只有 “按钮”"
-      },
-      "0.4.1": {
-        "en": "Repository checker findings fixed: Node.js 24 for lint and deploy, placeholder translation, Dependabot added [#52]\nWebhook server uses the built-in Node.js HTTP server, express and body-parser removed (52 packages less)\nDependencies updated (security fix for node-forge)",
-        "de": "Meldungen des Repository-Checkers behoben: Node.js 24 für Lint und Deploy, Übersetzung des Platzhalters, Dependabot ergänzt [#52]\nWebhook-Server nutzt den eingebauten HTTP-Server von Node.js, Express und body-parser entfernt (52 Pakete weniger)\nAbhängigkeiten aktualisiert (Sicherheitsupdate für node-forge)",
-        "ru": "Исправлены результаты проверки репозитория: Node.js 24 для линта и развертывания, перевод заполнителей, добавлен Dependabot [#52]\nСервер Webhook использует встроенный HTTP-сервер Node.js, экспресс-сервер и парсер тела удалены (на 52 пакета меньше)\nОбновлены зависимости (исправление безопасности для nodeforge)",
-        "pt": "Achados corrigidos: Node.js 24 para lint and deploy, tradução de espaço reservado, Dependabot adicionado [#52]\nO servidor Webhook usa o servidor HTTP Node.js, expresso e parser removido (52 pacotes a menos)\nDependências atualizadas (correção do node-forge)",
-        "nl": "De bevindingen van de repository-checker zijn opgelost: Node.js 24 voor lint en implementatie, vertaling van tijdelijke aanduidingen, Dependabot toegevoegd [#52]\nDe Webhook-server maakt gebruik van de ingebouwde HTTP-server Node.js, waarbij express en body-parser zijn verwijderd (52 pakketten minder)\nAfhankelijkheden bijgewerkt (beveiligingsoplossing voor node-forge)",
-        "fr": "Correction des résultats du Repository Checker : Node.js 24 pour lint and deploy, traduction des espaces réservés, ajout de Dependabot [#52]\nLe serveur Webhook utilise le serveur HTTP Node.js intégré, Express et Body-Parser supprimés (52 paquets de moins)\nDépendances mises à jour (correctif pour node-forge)",
-        "it": "Risolti i risultati del Repository Checker: Node.js 24 per lint and deploy, Dependabot aggiunto [#52]\nWebhook usa il server HTTP Node.js integrato, express e body-parser rimossi (52 pacchetti in meno)\nDipendenze aggiornate (fix per node-forge)",
-        "es": "Resultados corregidos del revisor de repositorios: Node.js 24 para lint y deploy, traducción de marcadores, Dependabot añadido [#52]\nEl servidor Webhook utiliza el servidor HTTP Node.js integrado, express y body parser (52 paquetes menos)\nDependencias actualizadas (solución de seguridad para node-forge)",
-        "pl": "Naprawiono wyniki sprawdzania repozytorium: Node.js 24 dla linków i wdrożenia, tłumaczenie symbolu zastępczego, dodano Dependabot [#52]\nSerwer Webhook używa wbudowanego serwera HTTP Node.js, usunięto ekspresowy i body parser (52 pakiety mniej)\nZaktualizowano zależności (poprawka zabezpieczeń dla node-forge)",
-        "uk": "Виправлено результати перевірки сховища: Node.js 24 для lint та розгортання, переклад заповнювача, додано Dependabot [#52]\nСервер Webhook використовує вбудований HTTP сервер Node.js, експрес і body-парсер видалено (52 пакетів менше)\nЗалежності оновлені (виправлення безпеки для node-forge)",
-        "zh-cn": "修复了存储库检查器的调查结果：添加 Dependabot 的 Node.js 24 用于 lint 和部署、占位符翻译 [#52]\nWebhook 服务器使用内置的 Node.js HTTP 服务器，删除了 express 和 body-parser（减少 52 个软件包）\n依赖项已更新（node-forge 的安全补丁）"
       }
     },
     "titleLang": {
