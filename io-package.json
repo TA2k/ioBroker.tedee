@@ -6,7 +6,7 @@
     "news": {
       "1.0.5": {
         "en": "Device names for Tedee Dry Contact and Door Sensor (device types 6 and 8)\n@iobroker/testing updated to 6.3.4",
-        "de": "Gerätenamen für Tedee Dry Contact und Door Sensor (Typ 6 und 8)\n@iobroker /test auf 6.3.4 aktualisiert",
+        "de": "Gerätenamen für Tedee Dry Contact und Türsensor (Gerätetyp 6 und 8)\n@iobroker/testing auf 6.3.4 aktualisiert",
         "ru": "Названия устройств для датчика сухого контакта и двери Tedee (типы устройств 6 и 8)\n@iobroker /тестирование обновлено до 6.3.4",
         "pt": "Nomes de dispositivos para Tedee Dry Contact and Door Sensor (tipos 6 e 8)\n@iobroker /testing atualizado para 6.3.4",
         "nl": "Apparaatnamen voor Tedee Dry Contact en Deursensor (apparaattypes 6 en 8)\n@iobroker /testing bijgewerkt naar 6.3.4",
