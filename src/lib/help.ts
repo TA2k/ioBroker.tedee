@@ -1,13 +1,11 @@
-'use strict';
-
 /**
  * The answer of the message "help": what the instance answers, written for AI agents (e.g. ioBroker.pi-agent or
- * the MCP server with send_to) and script authors. Keep it in sync with onMessage in main.js, handleCommand in
- * lib/pinManager.js and the remote states (createRemoteObjects).
+ * the MCP server with send_to) and script authors. Keep it in sync with onMessage in main.ts, handleCommand in
+ * lib/pinManager.ts and the remote states (createRemoteObjects).
  */
 
 /** Every command the instance answers; write = the command changes something or reveals a PIN code */
-const COMMANDS = [
+export const COMMANDS: { command: string; write: boolean }[] = [
   { command: 'help', write: false },
   { command: 'getPins', write: false },
   { command: 'getPin', write: true },
@@ -17,7 +15,7 @@ const COMMANDS = [
   { command: 'refreshPins', write: false },
 ];
 
-const HELP = `ioBroker.tedee: connects Tedee smart locks (Lock PRO, Lock GO) and keypads through the local API of the Tedee
+export const HELP = `ioBroker.tedee: connects Tedee smart locks (Lock PRO, Lock GO) and keypads through the local API of the Tedee
 Bridge, without cloud. Every lock is the device tedee.0.<lockId> (a number; its name from the Tedee app is the device
 name). The lock is read and operated through states; the messages manage the PIN codes of the keypad.
 
@@ -65,5 +63,3 @@ How to talk to the user:
   write it into states, scripts, notes or logs.
 - "Is the door locked?": state 6 (or remote.open false) = locked; doorState says whether the door is closed. Times in
   local time.`;
-
-module.exports = { HELP, COMMANDS };

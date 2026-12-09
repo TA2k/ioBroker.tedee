@@ -31,6 +31,7 @@ jobs:
           node-version: '24.x'
           # Uncomment the following line if your adapter cannot be installed using 'npm ci'
           # install-command: 'npm install'
+          type-checking: true
           lint: true
 
   # Runs adapter tests on all supported node versions and OSes
@@ -51,6 +52,7 @@ jobs:
           os: ${{ matrix.os }}
           # Uncomment the following line if your adapter cannot be installed using 'npm ci'
           # install-command: 'npm install'
+          build: true
 
   # Deploys the final package to npm and creates a GitHub release
   # Uses npm trusted publishing (no npm token): the package must be linked once on npmjs.com
@@ -76,5 +78,6 @@ jobs:
       - uses: ioBroker/testing-action-deploy@v1
         with:
           node-version: '24.x'
+          build: true
           # no npm-token: trusted publishing is used
           github-token: ${{ secrets.GITHUB_TOKEN }}

@@ -1,9 +1,8 @@
-'use strict';
+import type { AxiosError, AxiosRequestConfig, AxiosResponse } from 'axios';
+import { isUnreachable } from './bridgeStatus';
+import { describeBleError } from './bleError';
 
-const { isUnreachable } = require('./bridgeStatus');
-const { describeBleError } = require('./bleError');
-
-/**
+/*
  * PIN management for Tedee locks via the local Bridge API (>= 1.19).
  *
  * Reads all PINs of a lock and mirrors them as states (one channel per PIN plus a JSON list),
@@ -29,84 +28,160 @@ const ALIAS_MAX_BYTES = 32;
 /** interval for checking the PIN list for changes made in the Tedee app */
 const CHECK_INTERVAL_MS = 15 * 60 * 1000;
 
-/**
- * @typedef {object} PinInfo PIN record without the code
- * @property {number} id PIN id assigned by the lock
- * @property {string} alias name of the PIN
- * @property {number | null} startDate validity start, unix seconds (null = unbounded)
- * @property {number | null} endDate validity end, unix seconds (null = unbounded)
- * @property {number | null} dayStartTime daily window start, seconds from midnight (null = unbounded)
- * @property {number | null} dayEndTime daily window end, seconds from midnight (null = unbounded)
- * @property {number | null} weekdays bitmask, bit 0 = Monday ... bit 6 = Sunday (null = every day)
- */
+/** PIN record without the code */
+export interface PinInfo {
+  /** PIN id assigned by the lock */
+  id: number;
+  /** name of the PIN */
+  alias: string;
+  /** validity start, unix seconds (null = unbounded) */
+  startDate: number | null;
+  /** validity end, unix seconds (null = unbounded) */
+  endDate: number | null;
+  /** daily window start, seconds from midnight (null = unbounded) */
+  dayStartTime: number | null;
+  /** daily window end, seconds from midnight (null = unbounded) */
+  dayEndTime: number | null;
+  /** bitmask, bit 0 = Monday ... bit 6 = Sunday (null = every day) */
+  weekdays: number | null;
+}
 
-/**
- * @typedef {object} PinInput fields accepted by createPin / updatePin
- * @property {string | number} [pin] PIN code, 5-8 digits
- * @property {string} [alias] name, max. 32 bytes
- * @property {string | number | null} [startDate] date string, unix seconds or ms; null/0 = unbounded
- * @property {string | number | null} [endDate] date string, unix seconds or ms; null/0 = unbounded
- * @property {string | number | null} [dayStartTime] "HH:MM" or seconds from midnight; null = unbounded
- * @property {string | number | null} [dayEndTime] "HH:MM" or seconds from midnight; null = unbounded
- * @property {number | Array<string | number> | null} [weekdays] bitmask or list of days (["Mon", "Sat"] / ["Mo", "Sa"]); null = every day
- */
+/** Raw input of a date, time or weekday field */
+type RawInput = string | number | Array<string | number> | null | undefined;
 
-/**
- * @typedef {object} PinListEntry entry of pins.list
- * @property {number} id PIN id
- * @property {string} alias name
- * @property {boolean} active valid right now
- * @property {number | null} validFrom ms timestamp, null = unbounded
- * @property {number | null} validTo ms timestamp, null = unbounded
- * @property {string} dayStart "HH:MM" or empty
- * @property {string} dayEnd "HH:MM" or empty
- * @property {number} weekdays bitmask
- * @property {string} weekdaysText e.g. "Mon,Sat" or "every day"
- */
+/** Fields accepted by createPin / updatePin */
+export interface PinInput {
+  /** PIN code, 5-8 digits */
+  pin?: string | number;
+  /** name, max. 32 bytes */
+  alias?: string;
+  /** date string, unix seconds or ms; null/0 = unbounded */
+  startDate?: string | number | null;
+  /** date string, unix seconds or ms; null/0 = unbounded */
+  endDate?: string | number | null;
+  /** "HH:MM" or seconds from midnight; null = unbounded */
+  dayStartTime?: string | number | null;
+  /** "HH:MM" or seconds from midnight; null = unbounded */
+  dayEndTime?: string | number | null;
+  /** bitmask or list of days (["Mon", "Sat"] / ["Mo", "Sa"]); null = every day */
+  weekdays?: number | Array<string | number> | null;
+}
 
-/**
- * @typedef {object} PinCommand message of a sendTo command
- * @property {string | number} [lockId] lock id, optional if only one lock exists
- * @property {string | number} [pinId] PIN id (getPin, updatePin, deletePin)
- * @property {boolean} [includeCode] getPin: also return the PIN code
- */
+/** Entry of pins.list */
+export interface PinListEntry {
+  /** PIN id */
+  id: number;
+  /** name */
+  alias: string;
+  /** valid right now */
+  active: boolean;
+  /** ms timestamp, null = unbounded */
+  validFrom: number | null;
+  /** ms timestamp, null = unbounded */
+  validTo: number | null;
+  /** "HH:MM" or empty */
+  dayStart: string;
+  /** "HH:MM" or empty */
+  dayEnd: string;
+  /** bitmask */
+  weekdays: number;
+  /** e.g. "Mon,Sat" or "every day" */
+  weekdaysText: string;
+}
 
-/**
- * @typedef {object} BridgePin PIN record as returned by the bridge
- * @property {number} [id] PIN id
- * @property {string} [alias] name
- * @property {string} [pin] PIN code (only in GET /lock/{id}/pin/{pinId})
- * @property {number | null} [startDate] unix seconds
- * @property {number | null} [endDate] unix seconds
- * @property {number | null} [dayStartTime] seconds from midnight
- * @property {number | null} [dayEndTime] seconds from midnight
- * @property {number | null} [weekdays] bitmask
- */
+/** Message of a sendTo command */
+export interface PinCommand {
+  /** lock id, optional if only one lock exists */
+  lockId?: string | number;
+  /** PIN id (getPin, updatePin, deletePin) */
+  pinId?: string | number;
+  /** getPin: also return the PIN code */
+  includeCode?: boolean;
+}
 
-/**
- * @typedef {object} BridgeError axios error of a bridge request
- * @property {{status?: number, data?: Record<string, unknown>}} [response] HTTP response
- * @property {string} [code] network error code
- * @property {string} [message] message
- */
+/** PIN record as returned by the bridge */
+interface BridgePin {
+  /** PIN id */
+  id?: number;
+  /** name */
+  alias?: string;
+  /** PIN code (only in GET /lock/{id}/pin/{pinId}) */
+  pin?: string;
+  /** unix seconds */
+  startDate?: number | null;
+  /** unix seconds */
+  endDate?: number | null;
+  /** seconds from midnight */
+  dayStartTime?: number | null;
+  /** seconds from midnight */
+  dayEndTime?: number | null;
+  /** bitmask */
+  weekdays?: number | null;
+}
 
-/**
- * @typedef {ioBroker.Adapter & {
- *   requestClient: (config: import('axios').AxiosRequestConfig & { priority?: boolean }) => Promise<import('axios').AxiosResponse>,
- *   apiVersion: string,
- *   hashedAPIKey: () => string,
- *   pinCache: Record<string, object>,
- * }} TedeeAdapter
- */
+/** Request body of create / update */
+interface PinBody {
+  /** PIN code, 5-8 digits */
+  pin: string;
+  /** name */
+  alias: string;
+  /** unix seconds, 0 = unbounded */
+  startDate: number;
+  /** unix seconds, 0 = unbounded */
+  endDate: number;
+  /** seconds from midnight, 0 = unbounded */
+  dayStartTime: number;
+  /** seconds from midnight, 0 = unbounded */
+  dayEndTime: number;
+  /** bitmask, 127 = every day */
+  weekdays: number;
+}
+
+/** Request to the bridge, `priority` puts it in front of the queue */
+export type BridgeRequest = AxiosRequestConfig & { priority?: boolean };
+
+/** PIN alias cache of a lock, shared with lastAction.pinAlias */
+export interface PinAliasCache {
+  /** version of the PIN list on the lock */
+  listVersion: number;
+  /** PIN id -> alias */
+  aliases: Record<number, string>;
+  /** false: bridge without PIN API */
+  supported: boolean;
+  /** running request */
+  loading: Promise<void> | null;
+}
+
+/** What the PIN manager needs from the adapter */
+export interface TedeeAdapter extends ioBroker.Adapter {
+  /** sends a request through the request queue */
+  requestClient: (config: BridgeRequest) => Promise<AxiosResponse>;
+  /** API version in the URL, e.g. v1.0 */
+  apiVersion: string;
+  /** api_token header for one request */
+  hashedAPIKey: () => string;
+  /** PIN alias cache per lock */
+  pinCache: Record<string, PinAliasCache>;
+}
+
+/** PINs of a registered lock */
+interface LockPins {
+  /** version of the PIN list on the lock */
+  listVersion: number;
+  /** PIN id -> PIN */
+  pins: Map<number, PinInfo>;
+  /** false: bridge without PIN API */
+  supported: boolean;
+}
 
 /**
  * Error with a message that can be returned to the caller of a sendTo command.
  */
-class PinError extends Error {
+export class PinError extends Error {
   /**
-   * @param {string} message message for the caller
+   * @param message message for the caller
    */
-  constructor(message) {
+  constructor(message: string) {
     super(message);
     this.name = 'PinError';
   }
@@ -115,30 +190,24 @@ class PinError extends Error {
 /**
  * Reads and changes the PINs of the registered locks.
  */
-class PinManager {
+export class PinManager {
+  /** registered locks */
+  readonly locks: Record<string, LockPins> = {};
+  /** all bridge requests of this module run one after another */
+  private queue: Promise<unknown> = Promise.resolve();
+  private checkInterval: ioBroker.Interval | undefined = undefined;
+
   /**
-   * @param {TedeeAdapter} adapter the Tedee adapter instance
+   * @param adapter the Tedee adapter instance
    */
-  constructor(adapter) {
-    this.adapter = adapter;
-    /** @type {Record<string, {listVersion: number, pins: Map<number, PinInfo>, supported: boolean}>} */
-    this.locks = {};
-    /**
-     * all bridge requests of this module run one after another
-     *
-     * @type {Promise<unknown>}
-     */
-    this.queue = Promise.resolve();
-    /** @type {ioBroker.Interval | undefined} */
-    this.checkInterval = null;
-  }
+  constructor(private readonly adapter: TedeeAdapter) {}
 
   /**
    * Registers a lock for PIN management.
    *
-   * @param {string} lockId device id of the lock
+   * @param lockId device id of the lock
    */
-  addLock(lockId) {
+  addLock(lockId: string): void {
     if (!this.locks[lockId]) {
       this.locks[lockId] = { listVersion: 0, pins: new Map(), supported: true };
     }
@@ -147,18 +216,17 @@ class PinManager {
   /**
    * Loads the PINs of all registered locks and starts the periodic change check.
    *
-   * @returns {Promise<void>}
    */
-  async start() {
+  async start(): Promise<void> {
     for (const lockId of Object.keys(this.locks)) {
-      await this.load(lockId, true).catch((e) => {
+      await this.load(lockId, true).catch((e: Error) => {
         // an unreachable bridge is reported once by the adapter, the list is loaded when it is back
         this.adapter.log[isUnreachable(e) ? 'debug' : 'warn'](`PIN management ${lockId}: ${e.message}`);
       });
     }
     this.checkInterval = this.adapter.setInterval(() => {
       for (const lockId of Object.keys(this.locks)) {
-        this.load(lockId, false).catch((e) => this.adapter.log.debug(`PIN check ${lockId}: ${e.message}`));
+        this.load(lockId, false).catch((e: Error) => this.adapter.log.debug(`PIN check ${lockId}: ${e.message}`));
       }
     }, CHECK_INTERVAL_MS);
   }
@@ -166,12 +234,11 @@ class PinManager {
   /**
    * Runs a function after all previously queued bridge requests of this module.
    *
-   * @template T
-   * @param {() => Promise<T>} fn function to run
-   * @returns {Promise<T>} result of fn
+   * @param fn function to run
+   * @returns result of fn
    */
-  enqueue(fn) {
-    // @KI_HINWEIS: the bridge handles one local API request at a time and reads PINs via BLE,
+  private enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    // the bridge handles one local API request at a time and reads PINs via BLE,
     // parallel PIN requests would only produce 409 / ECONNRESET
     const run = this.queue.then(fn, fn);
     this.queue = run.catch(() => undefined);
@@ -181,15 +248,21 @@ class PinManager {
   /**
    * Sends a request to the bridge.
    *
-   * @param {string} method HTTP method
-   * @param {string} path path below /v1.0
-   * @param {{data?: object, params?: object, retry?: boolean}} [options] body, query, allow automatic retries (GET only)
-   * @returns {Promise<import('axios').AxiosResponse>} response
+   * @param method HTTP method
+   * @param path path below /v1.0
+   * @param options request options
+   * @param options.data request body
+   * @param options.params query parameters
+   * @param options.retry true: automatic retries of the HTTP client (GET only)
+   * @returns response
    */
-  request(method, path, options = {}) {
+  private request(
+    method: string,
+    path: string,
+    options: { data?: object; params?: object; retry?: boolean } = {},
+  ): Promise<AxiosResponse> {
     const a = this.adapter;
-    /** @type {Record<string, string>} */
-    const headers = { accept: '*/*', api_token: a.hashedAPIKey() };
+    const headers: Record<string, string> = { accept: '*/*', api_token: a.hashedAPIKey() };
     if (options.data) {
       headers['Content-Type'] = 'application/json';
     }
@@ -201,15 +274,14 @@ class PinManager {
       params: options.params,
       // the bridge streams long PIN lists, ~20 s per 100 PINs
       timeout: 2 * 60 * 1000,
-      validateStatus: (/** @type {number} */ status) => (status >= 200 && status < 300) || status === 304,
+      validateStatus: (status: number) => (status >= 200 && status < 300) || status === 304,
       // writes are only repeated after 503 (bridge busy, request not read),
       // a timeout or reset does not prove that nothing changed
       'axios-retry': options.retry
         ? undefined
         : {
             retries: 3,
-            retryCondition: (/** @type {import('axios').AxiosError} */ error) =>
-              !!error.response && error.response.status === 503,
+            retryCondition: (error: AxiosError) => !!error.response && error.response.status === 503,
             retryDelay: () => 1000,
           },
     });
@@ -218,12 +290,14 @@ class PinManager {
   /**
    * Converts a bridge error into a readable message, never includes the request body.
    *
-   * @param {BridgeError} error axios error
-   * @returns {string} message
+   * @param error axios error
+   * @returns message
    */
-  describeError(error) {
-    const status = error && error.response && error.response.status;
-    const description = error && error.response && error.response.data && error.response.data['error-description'];
+  private describeError(error: unknown): string {
+    const err = error as AxiosError<Record<string, unknown>> | undefined;
+    const status = err?.response?.status;
+    const raw = err?.response?.data?.['error-description'];
+    const description = typeof raw === 'string' ? raw : '';
     switch (status) {
       case 400:
         return `invalid request${description ? `: ${description}` : ''}`;
@@ -232,7 +306,7 @@ class PinManager {
       case 405:
         return 'lock is disconnected';
       case 406: {
-        const reason = describeBleError(error.response && error.response.data);
+        const reason = describeBleError(err?.response?.data);
         return `lock reported an error${reason ? `: ${reason}` : ''}`;
       }
       case 409:
@@ -240,32 +314,31 @@ class PinManager {
       case 503:
         return 'bridge is busy, please try again';
       default:
-        return (error && (error.code || error.message)) || 'unknown error';
+        return err?.code || err?.message || 'unknown error';
     }
   }
 
   /**
    * Loads the PIN list (and the details of every PIN) of a lock and updates the states.
    *
-   * @param {string} lockId device id of the lock
-   * @param {boolean} force reload even if listVersion is unchanged
-   * @returns {Promise<void>}
+   * @param lockId device id of the lock
+   * @param force reload even if listVersion is unchanged
    */
-  load(lockId, force) {
+  load(lockId: string, force: boolean): Promise<void> {
     return this.enqueue(async () => {
       this.addLock(lockId);
       const lock = this.locks[lockId];
       if (!lock.supported) {
         return;
       }
-      let res;
+      let res: AxiosResponse;
       try {
         res = await this.request('get', `/lock/${lockId}/pin`, {
           params: !force && lock.listVersion ? { listVersion: lock.listVersion } : undefined,
           retry: true,
         });
       } catch (error) {
-        const status = error && error.response && error.response.status;
+        const status = (error as AxiosError | undefined)?.response?.status;
         if (status === 400 || status === 404) {
           lock.supported = false;
           this.adapter.log.warn(`Lock ${lockId}: bridge does not support the PIN API (Bridge API >= 1.19 required)`);
@@ -277,9 +350,8 @@ class PinManager {
         await this.updateActive(lockId);
         return;
       }
-      const list = res.data && Array.isArray(res.data.pins) ? res.data.pins : [];
-      /** @type {Map<number, PinInfo>} */
-      const pins = new Map();
+      const list: BridgePin[] = res.data && Array.isArray(res.data.pins) ? res.data.pins : [];
+      const pins = new Map<number, PinInfo>();
       for (const entry of list) {
         if (!entry || entry.id == null) {
           continue;
@@ -304,16 +376,17 @@ class PinManager {
   /**
    * Builds a PinInfo from a bridge response, the PIN code is dropped.
    *
-   * @param {BridgePin} detail response of GET /lock/{id}/pin/{pinId}
-   * @param {BridgePin} entry entry of the PIN list
-   * @returns {PinInfo} PIN without code
+   * @param detail response of GET /lock/{id}/pin/{pinId}
+   * @param entry entry of the PIN list
+   * @returns PIN without code
    */
-  toPinInfo(detail, entry) {
+  private toPinInfo(detail: BridgePin, entry: BridgePin): PinInfo {
     /**
-     * @param {number | null | undefined} value raw value
-     * @returns {number | null} number, null for unbounded (null or 0)
+     * @param value raw value
+     * @returns number, null for unbounded (null or 0)
      */
-    const bound = (value) => (value == null || Number(value) === 0 ? null : Number(value));
+    const bound = (value: number | null | undefined): number | null =>
+      value == null || Number(value) === 0 ? null : Number(value);
     return {
       id: Number(entry.id),
       alias: (detail && detail.alias) || entry.alias || '',
@@ -328,13 +401,12 @@ class PinManager {
   /**
    * Shares the aliases with lastAction.pinAlias, so no second PIN list request is needed.
    *
-   * @param {string} lockId device id of the lock
+   * @param lockId device id of the lock
    */
-  updateAliasCache(lockId) {
+  private updateAliasCache(lockId: string): void {
     const a = this.adapter;
     const lock = this.locks[lockId];
-    /** @type {Record<number, string>} */
-    const aliases = {};
+    const aliases: Record<number, string> = {};
     for (const pin of lock.pins.values()) {
       aliases[pin.id] = pin.alias;
     }
@@ -345,11 +417,11 @@ class PinManager {
    * Checks whether a PIN is valid right now (date range, weekday, daily window).
    * Uses the time zone of the ioBroker host, which should match the lock.
    *
-   * @param {PinInfo} pin PIN
-   * @param {Date} [now] point in time
-   * @returns {boolean} true if the PIN can be used now
+   * @param pin PIN
+   * @param now point in time
+   * @returns true if the PIN can be used now
    */
-  isActive(pin, now = new Date()) {
+  isActive(pin: PinInfo, now = new Date()): boolean {
     const ts = now.getTime() / 1000;
     if (pin.startDate && ts < pin.startDate) {
       return false;
@@ -375,10 +447,10 @@ class PinManager {
   /**
    * Formats seconds from midnight as HH:MM.
    *
-   * @param {number | null} seconds seconds from midnight
-   * @returns {string} "HH:MM" or empty string
+   * @param seconds seconds from midnight
+   * @returns "HH:MM" or empty string
    */
-  formatTime(seconds) {
+  formatTime(seconds: number | null): string {
     if (seconds == null) {
       return '';
     }
@@ -390,10 +462,10 @@ class PinManager {
   /**
    * Formats a weekday bitmask.
    *
-   * @param {number | null} weekdays bitmask
-   * @returns {string} e.g. "Mon,Tue" or "every day"
+   * @param weekdays bitmask
+   * @returns e.g. "Mon,Tue" or "every day"
    */
-  formatWeekdays(weekdays) {
+  formatWeekdays(weekdays: number | null): string {
     if (weekdays == null || weekdays === 127) {
       return 'every day';
     }
@@ -403,10 +475,10 @@ class PinManager {
   /**
    * Builds the entry of a PIN for pins.list.
    *
-   * @param {PinInfo} pin PIN
-   * @returns {PinListEntry} JSON entry
+   * @param pin PIN
+   * @returns JSON entry
    */
-  toListEntry(pin) {
+  toListEntry(pin: PinInfo): PinListEntry {
     return {
       id: pin.id,
       alias: pin.alias,
@@ -423,10 +495,9 @@ class PinManager {
   /**
    * Creates / updates all PIN states of a lock and removes channels of deleted PINs.
    *
-   * @param {string} lockId device id of the lock
-   * @returns {Promise<void>}
+   * @param lockId device id of the lock
    */
-  async writeStates(lockId) {
+  private async writeStates(lockId: string): Promise<void> {
     const a = this.adapter;
     const lock = this.locks[lockId];
     const base = `${lockId}.pins`;
@@ -477,14 +548,19 @@ class PinManager {
   /**
    * Creates a state object if needed.
    *
-   * @param {string} id state id
-   * @param {string} name name
-   * @param {ioBroker.CommonType} type type
-   * @param {string} role role
-   * @param {boolean} write writable
-   * @returns {Promise<void>}
+   * @param id state id
+   * @param name name
+   * @param type type
+   * @param role role
+   * @param write writable
    */
-  async ensureState(id, name, type, role, write) {
+  private async ensureState(
+    id: string,
+    name: string,
+    type: ioBroker.CommonType,
+    role: string,
+    write: boolean,
+  ): Promise<void> {
     await this.adapter.extendObjectAsync(id, {
       type: 'state',
       common: {
@@ -502,10 +578,9 @@ class PinManager {
   /**
    * Recalculates the "active" states, called with every poll of the lock status.
    *
-   * @param {string} [lockId] only this lock, default all
-   * @returns {Promise<void>}
+   * @param lockId only this lock, default all
    */
-  async updateActive(lockId) {
+  async updateActive(lockId?: string): Promise<void> {
     const ids = lockId ? [lockId] : Object.keys(this.locks);
     for (const id of ids) {
       const lock = this.locks[id];
@@ -522,10 +597,10 @@ class PinManager {
   /**
    * Returns the PIN list of a lock (without codes).
    *
-   * @param {string} lockId device id of the lock
-   * @returns {PinListEntry[]} entries as in pins.list
+   * @param lockId device id of the lock
+   * @returns entries as in pins.list
    */
-  getList(lockId) {
+  getList(lockId: string): PinListEntry[] {
     const lock = this.locks[lockId];
     return lock ? [...lock.pins.values()].map((pin) => this.toListEntry(pin)) : [];
   }
@@ -533,10 +608,10 @@ class PinManager {
   /**
    * Determines the lock for a command. Without lockId the only lock is used.
    *
-   * @param {string | number | undefined} lockId lock id from the message
-   * @returns {string} lock id
+   * @param lockId lock id from the message
+   * @returns lock id
    */
-  resolveLock(lockId) {
+  private resolveLock(lockId: string | number | undefined): string {
     const ids = Object.keys(this.locks);
     if (lockId == null || lockId === '') {
       if (ids.length === 1) {
@@ -557,10 +632,10 @@ class PinManager {
   /**
    * Parses the PIN id from a message.
    *
-   * @param {string | number | undefined} pinId PIN id
-   * @returns {number} PIN id
+   * @param pinId PIN id
+   * @returns PIN id
    */
-  parsePinId(pinId) {
+  private parsePinId(pinId: string | number | undefined): number {
     const id = Number(pinId);
     if (!Number.isInteger(id) || id < 0) {
       throw new PinError('pinId must be a number');
@@ -571,12 +646,12 @@ class PinManager {
   /**
    * Converts a date input to unix seconds, 0 = unbounded.
    *
-   * @param {string | number | Array<string | number> | null | undefined} value date string, unix seconds, ms or null.
+   * @param value date string, unix seconds, ms or null.
    *   A plain date ("2026-11-30") is local time, start of the day (startDate) or end of the day (endDate).
-   * @param {string} field field name for the error message
-   * @returns {number} unix seconds
+   * @param field field name for the error message
+   * @returns unix seconds
    */
-  parseDate(value, field) {
+  parseDate(value: RawInput, field: string): number {
     if (value == null || value === '' || value === 0) {
       return 0;
     }
@@ -602,11 +677,11 @@ class PinManager {
   /**
    * Converts a time input to seconds from midnight.
    *
-   * @param {string | number | Array<string | number> | null | undefined} value "HH:MM", "HH:MM:SS" or seconds
-   * @param {string} field field name for the error message
-   * @returns {number} seconds from midnight, 0 = unbounded
+   * @param value "HH:MM", "HH:MM:SS" or seconds
+   * @param field field name for the error message
+   * @returns seconds from midnight, 0 = unbounded
    */
-  parseTime(value, field) {
+  parseTime(value: RawInput, field: string): number {
     if (value == null || value === '') {
       return 0;
     }
@@ -631,10 +706,10 @@ class PinManager {
   /**
    * Converts a weekday input to the bitmask.
    *
-   * @param {number | string | Array<string | number> | null | undefined} value bitmask or list of weekday names / numbers (1 = Monday ... 7 = Sunday)
-   * @returns {number} bitmask
+   * @param value bitmask or list of weekday names / numbers (1 = Monday ... 7 = Sunday)
+   * @returns bitmask
    */
-  parseWeekdays(value) {
+  parseWeekdays(value: RawInput): number {
     if (value == null || value === '') {
       return 127;
     }
@@ -668,12 +743,12 @@ class PinManager {
   /**
    * Builds and validates the request body for create / update.
    *
-   * @param {PinInput} input fields from the message
-   * @param {BridgePin} [current] current PIN record (update), contains the code
-   * @returns {object} request body
+   * @param input fields from the message
+   * @param current current PIN record (update), contains the code
+   * @returns request body
    */
-  buildBody(input, current) {
-    const has = (/** @type {string} */ key) => Object.prototype.hasOwnProperty.call(input, key);
+  buildBody(input: PinInput, current?: BridgePin): PinBody {
+    const has = (key: keyof PinInput): boolean => Object.prototype.hasOwnProperty.call(input, key);
     const pin = has('pin') ? String(input.pin) : current && current.pin;
     if (!pin || !PIN_REGEX.test(pin)) {
       throw new PinError('pin must be a string of 5 to 8 digits');
@@ -683,19 +758,23 @@ class PinManager {
       throw new PinError(`alias is too long (max. ${ALIAS_MAX_BYTES} bytes)`);
     }
     /**
-     * @param {'startDate' | 'endDate' | 'dayStartTime' | 'dayEndTime' | 'weekdays'} key field
-     * @param {(value: string | number | Array<string | number> | null | undefined) => number} parse parser for new values
-     * @param {number} fallback value if neither given nor present
-     * @returns {number} value
+     * @param key field
+     * @param parse parser for new values
+     * @param fallback value if neither given nor present
+     * @returns value
      */
-    const value = (key, parse, fallback) => {
+    const value = (
+      key: 'startDate' | 'endDate' | 'dayStartTime' | 'dayEndTime' | 'weekdays',
+      parse: (value: RawInput) => number,
+      fallback: number,
+    ): number => {
       if (has(key)) {
         return parse(input[key]);
       }
       const old = current && current[key];
       return old == null ? fallback : Number(old);
     };
-    const body = {
+    const body: PinBody = {
       pin,
       alias,
       startDate: value('startDate', (v) => this.parseDate(v, 'startDate'), 0),
@@ -716,12 +795,12 @@ class PinManager {
   /**
    * Handles a sendTo command.
    *
-   * @param {string} command getPins | getPin | createPin | updatePin | deletePin | refreshPins
-   * @param {PinCommand & PinInput} message message object
-   * @returns {Promise<object>} answer for the caller
+   * @param command getPins | getPin | createPin | updatePin | deletePin | refreshPins
+   * @param message message object
+   * @returns answer for the caller
    */
-  async handleCommand(command, message) {
-    const msg = message && typeof message === 'object' ? message : {};
+  async handleCommand(command: string, message: unknown): Promise<object> {
+    const msg: PinCommand & PinInput = message && typeof message === 'object' ? message : {};
     const lockId = this.resolveLock(msg.lockId);
     switch (command) {
       case 'getPins':
@@ -731,11 +810,12 @@ class PinManager {
         const pinId = this.parsePinId(msg.pinId);
         const res = await this.enqueue(() =>
           this.request('get', `/lock/${lockId}/pin/${pinId}`, { retry: true }),
-        ).catch((error) => {
+        ).catch((error: unknown) => {
           throw new PinError(this.describeError(error));
         });
-        /** @type {PinListEntry & {pin?: string}} */
-        const result = this.toListEntry(this.toPinInfo(res.data, { id: pinId, alias: '' }));
+        const result: PinListEntry & { pin?: string } = this.toListEntry(
+          this.toPinInfo(res.data, { id: pinId, alias: '' }),
+        );
         if (msg.includeCode === true) {
           result.pin = res.data.pin;
         }
@@ -745,7 +825,7 @@ class PinManager {
       case 'createPin': {
         const body = this.buildBody(msg);
         const res = await this.enqueue(() => this.request('post', `/lock/${lockId}/pin`, { data: body })).catch(
-          (error) => {
+          (error: unknown) => {
             throw new PinError(this.describeError(error));
           },
         );
@@ -761,7 +841,7 @@ class PinManager {
           const current = await this.request('get', `/lock/${lockId}/pin/${pinId}`, { retry: true });
           const body = this.buildBody(msg, current.data);
           await this.request('put', `/lock/${lockId}/pin/${pinId}`, { data: body });
-        }).catch((error) => {
+        }).catch((error: unknown) => {
           throw error instanceof PinError ? error : new PinError(this.describeError(error));
         });
         this.adapter.log.info(`Lock ${lockId}: PIN ${pinId} updated`);
@@ -787,12 +867,11 @@ class PinManager {
   /**
    * Deletes a PIN from the lock and reloads the list.
    *
-   * @param {string} lockId device id of the lock
-   * @param {number} pinId PIN id
-   * @returns {Promise<void>}
+   * @param lockId device id of the lock
+   * @param pinId PIN id
    */
-  async deletePin(lockId, pinId) {
-    await this.enqueue(() => this.request('delete', `/lock/${lockId}/pin/${pinId}`)).catch((error) => {
+  private async deletePin(lockId: string, pinId: number): Promise<void> {
+    await this.enqueue(() => this.request('delete', `/lock/${lockId}/pin/${pinId}`)).catch((error: unknown) => {
       throw new PinError(this.describeError(error));
     });
     this.adapter.log.info(`Lock ${lockId}: PIN ${pinId} deleted`);
@@ -802,11 +881,10 @@ class PinManager {
   /**
    * Handles writes to pins.refresh and pins.<id>.delete.
    *
-   * @param {string} lockId device id of the lock
-   * @param {string[]} rest id parts after "<lockId>.pins"
-   * @returns {Promise<void>}
+   * @param lockId device id of the lock
+   * @param rest id parts after "<lockId>.pins"
    */
-  async handleStateChange(lockId, rest) {
+  async handleStateChange(lockId: string, rest: string[]): Promise<void> {
     try {
       if (rest.length === 1 && rest[0] === 'refresh') {
         await this.load(this.resolveLock(lockId), true);
@@ -814,9 +892,7 @@ class PinManager {
         await this.deletePin(this.resolveLock(lockId), this.parsePinId(rest[0]));
       }
     } catch (error) {
-      this.adapter.log.warn(`PIN management: ${error.message}`);
+      this.adapter.log.warn(`PIN management: ${(error as Error).message}`);
     }
   }
 }
-
-module.exports = { PinManager, PinError };
