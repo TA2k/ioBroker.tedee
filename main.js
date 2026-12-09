@@ -16,6 +16,7 @@ const axiosRetry = require('axios-retry').default;
 const { PinManager, PinError } = require('./lib/pinManager');
 const { RequestQueue } = require('./lib/requestQueue');
 const { isUnreachable } = require('./lib/bridgeStatus');
+const { describeBleError } = require('./lib/bleError');
 const { HELP, COMMANDS } = require('./lib/help');
 const {
   DEVICE_FIELDS,
@@ -1258,6 +1259,13 @@ class Tedee extends utils.Adapter {
           this.log.warn(
             `Command ${command} for lock ${deviceId} failed: connection reset by the busy bridge, please try again`,
           );
+          return;
+        }
+        if (error.response && error.response.status === 406) {
+          // the lock refused the command (e.g. already locked, busy, not calibrated), not an adapter error
+          const reason = describeBleError(error.response.data);
+          this.log.warn(`Command ${command} for lock ${deviceId} refused by the lock${reason ? `: ${reason}` : ''}`);
+          this.log.debug(`Bridge response 406: ${JSON.stringify(error.response.data)}`);
           return;
         }
         this.logRequestError(error, `Command ${command} for lock ${deviceId}`);
