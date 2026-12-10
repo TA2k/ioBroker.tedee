@@ -1,7 +1,9 @@
 name: Auto-Merge Dependabot PRs
 
+# pull_request instead of pull_request_target: Dependabot PRs come from this repository and get a
+# writable token via "permissions"; PRs from forks are skipped without a startup failure
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened]
 
 jobs:
