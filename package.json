@@ -55,7 +55,6 @@
     "prebuild": "rimraf build",
     "build": "build-adapter ts",
     "watch": "build-adapter ts --watch",
-    "prepare": "npm run build",
     "test:ts": "mocha --config test/mocharc.custom.json \"src/**/*.test.ts\"",
     "test:package": "mocha test/package --exit",
     "test:integration": "mocha test/integration --exit",

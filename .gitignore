@@ -6,8 +6,6 @@
 *.code-workspace
 node_modules
 
-# compiled TypeScript (built by CI, before publishing and by the "prepare" script on install from GitHub)
-build/
 nbproject
 
 # npm package files
