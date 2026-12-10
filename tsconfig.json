@@ -22,7 +22,7 @@
         "noImplicitAny": true,
 
         // type definitions for the unit tests (mocha, chai)
-        "types": ["node", "mocha", "chai"],
+        "types": ["node", "mocha", "chai", "chai-as-promised"],
 
         "sourceMap": true,
         "inlineSourceMap": false

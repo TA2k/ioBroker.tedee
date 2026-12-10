@@ -5,8 +5,7 @@
 // The adapter-core module gives you access to the core ioBroker functions
 // you need to create an adapter
 import * as utils from '@iobroker/adapter-core';
-import axios, { type AxiosError, type AxiosInstance, type AxiosResponse } from 'axios';
-import axiosRetry from 'axios-retry';
+import axios, { type AxiosError, type AxiosInstance, type AxiosRequestConfig, type AxiosResponse } from 'axios';
 import * as crypto from 'node:crypto';
 import * as http from 'node:http';
 import * as os from 'node:os';
@@ -26,6 +25,7 @@ import {
 } from './lib/objects';
 import { type BridgeRequest, type PinAliasCache, PinError, PinManager } from './lib/pinManager';
 import { RequestQueue } from './lib/requestQueue';
+import { exponentialDelay, type RetryPolicy, sendWithRetry } from './lib/retry';
 
 /** Device of GET /lock */
 interface BridgeDevice {
@@ -129,42 +129,46 @@ class Tedee extends utils.Adapter {
       // commands are not retried, they failed completely. One connection per request avoids this.
       httpAgent: new http.Agent({ keepAlive: false }),
     });
-    //retry on 405-599 and timeout
-    //calculate a new header for each retry
-    // Lock commands (lock/unlock/pull) set their own retry rule per request via
-    // the 'axios-retry' request option, see sendCommand. A 405/406 or a timeout after a command
-    // does not prove the motor did not move.
-
-    axiosRetry(this.httpClient, {
-      retries: 3,
-      // 503 = bridge busy, it asks for "Retry-After: 1"
-      retryDelay: (retryCount, error) =>
-        error.response && error.response.status === 503 ? 1000 : axiosRetry.exponentialDelay(retryCount, error),
-      onRetry: (retryCount, err, cfg) => {
-        if (err.response && err.response.status === 503) {
-          // bridge busy (e.g. Tedee app or another system), normal operation
-          this.log.debug(`Bridge busy, retrying ${cfg.url} in 1 s`);
-        } else if (err.response) {
-          this.log.warn(`Retrying request to ${cfg.url} after ${err.response.status} ${err.response.statusText}`);
-        } else if (isUnreachable(err) || err.code === 'ECONNRESET') {
-          // unreachable: reported once by setBridgeReachable(); reset: the busy bridge dropped a
-          // waiting connection (Bridge API 1.20), normal operation like 503
-          this.log.debug(`Retrying request to ${cfg.url} after ${err.code}`);
-        } else {
-          this.log.warn(`Retrying request to ${cfg.url} after ${err.code}`);
-        }
-        if (cfg.headers) {
-          cfg.headers.api_token = this.hashedAPIKey();
-        }
-      },
-      retryCondition: (error) => {
-        return (
-          error.code !== 'ECONNABORTED' &&
-          (!error.response || (error.response.status >= 405 && error.response.status <= 599))
-        );
-      },
-    });
     this.pinManager = new PinManager(this);
+  }
+
+  /**
+   * Default retry rule: repeat on 405-599 and network errors, not after a timeout.
+   * Lock commands (lock/unlock/pull) and PIN changes set their own rule per request
+   * (retryPolicy), a 405/406 or a timeout after a command does not prove the motor did not move.
+   */
+  private readonly defaultRetry: RetryPolicy = {
+    retries: 3,
+    retryCondition: (error) =>
+      error.code !== 'ECONNABORTED' &&
+      (!error.response || (error.response.status >= 405 && error.response.status <= 599)),
+    // 503 = bridge busy, it asks for "Retry-After: 1"
+    retryDelay: (attempt, error) => (error.response?.status === 503 ? 1000 : exponentialDelay(attempt, error)),
+  };
+
+  /**
+   * Logs a repetition and calculates a new token for it (the token contains a timestamp).
+   *
+   * @param _attempt repetition, counts from 1
+   * @param err error of the previous attempt
+   * @param cfg request of the next attempt
+   */
+  private onRetry(_attempt: number, err: AxiosError, cfg: AxiosRequestConfig): void {
+    if (err.response && err.response.status === 503) {
+      // bridge busy (e.g. Tedee app or another system), normal operation
+      this.log.debug(`Bridge busy, retrying ${cfg.url} in 1 s`);
+    } else if (err.response) {
+      this.log.warn(`Retrying request to ${cfg.url} after ${err.response.status} ${err.response.statusText}`);
+    } else if (isUnreachable(err) || err.code === 'ECONNRESET') {
+      // unreachable: reported once by setBridgeReachable(); reset: the busy bridge dropped a
+      // waiting connection (Bridge API 1.20), normal operation like 503
+      this.log.debug(`Retrying request to ${cfg.url} after ${err.code}`);
+    } else {
+      this.log.warn(`Retrying request to ${cfg.url} after ${err.code}`);
+    }
+    if (cfg.headers) {
+      cfg.headers = { ...cfg.headers, api_token: this.hashedAPIKey() };
+    }
   }
 
   /**
@@ -177,9 +181,19 @@ class Tedee extends utils.Adapter {
    * @returns response
    */
   readonly requestClient = (config: BridgeRequest): Promise<AxiosResponse> => {
-    const { priority, ...request } = config;
+    const { priority, retryPolicy, ...request } = config;
+    const policy = { ...this.defaultRetry, ...retryPolicy };
     return this.requestQueue
-      .run(() => this.httpClient(request), priority)
+      .run(
+        () =>
+          sendWithRetry(
+            (req) => this.httpClient(req),
+            request,
+            policy,
+            (attempt, err, cfg) => this.onRetry(attempt, err, cfg),
+          ),
+        priority,
+      )
       .then(
         (res) => {
           this.setBridgeReachable(true);
@@ -1259,7 +1273,7 @@ class Tedee extends utils.Adapter {
       // or resets a waiting connection. Retry after a short delay in both cases." Lock and unlock
       // twice leave the same state; pull is not repeated after a reset, a second pull would open the
       // door again. Other errors (405, 406, timeout) do not prove that the motor did not move.
-      'axios-retry': {
+      retryPolicy: {
         retries: 3,
         retryCondition: (error: AxiosError) =>
           (!!error.response && error.response.status === 503) ||

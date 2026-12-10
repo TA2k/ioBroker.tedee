@@ -123,7 +123,7 @@ class PinManager {
       validateStatus: (status) => status >= 200 && status < 300 || status === 304,
       // writes are only repeated after 503 (bridge busy, request not read),
       // a timeout or reset does not prove that nothing changed
-      "axios-retry": options.retry ? void 0 : {
+      retryPolicy: options.retry ? void 0 : {
         retries: 3,
         retryCondition: (error) => !!error.response && error.response.status === 503,
         retryDelay: () => 1e3

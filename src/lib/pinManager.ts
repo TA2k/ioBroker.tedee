@@ -1,6 +1,7 @@
 import type { AxiosError, AxiosRequestConfig, AxiosResponse } from 'axios';
 import { isUnreachable } from './bridgeStatus';
 import { describeBleError } from './bleError';
+import type { RetryPolicy } from './retry';
 
 /*
  * PIN management for Tedee locks via the local Bridge API (>= 1.19).
@@ -137,8 +138,8 @@ interface PinBody {
   weekdays: number;
 }
 
-/** Request to the bridge, `priority` puts it in front of the queue */
-export type BridgeRequest = AxiosRequestConfig & { priority?: boolean };
+/** Request to the bridge, `priority` puts it in front of the queue, `retryPolicy` replaces the default retry rule */
+export type BridgeRequest = AxiosRequestConfig & { priority?: boolean; retryPolicy?: Partial<RetryPolicy> };
 
 /** PIN alias cache of a lock, shared with lastAction.pinAlias */
 export interface PinAliasCache {
@@ -277,7 +278,7 @@ export class PinManager {
       validateStatus: (status: number) => (status >= 200 && status < 300) || status === 304,
       // writes are only repeated after 503 (bridge busy, request not read),
       // a timeout or reset does not prove that nothing changed
-      'axios-retry': options.retry
+      retryPolicy: options.retry
         ? undefined
         : {
             retries: 3,
