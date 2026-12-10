@@ -13,7 +13,7 @@
     "connectionType": "cloud",
     "dataSource": "poll",
     "connectionIndicator": "yes",
-    "language": "JavaScript",
+    "language": "TypeScript",
     "nodeVersion": "16",
     "adminUi": "json",
     "tools": ["ESLint", "type checking", "Prettier"],

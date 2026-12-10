@@ -1,22 +1,36 @@
-'use strict';
-
-/**
- * The answer of the message "help": what the instance answers, written for AI agents (e.g. ioBroker.pi-agent or
- * the MCP server with send_to) and script authors. Keep it in sync with onMessage in main.js, handleCommand in
- * lib/pinManager.js and the remote states (createRemoteObjects).
- */
-
-/** Every command the instance answers; write = the command changes something or reveals a PIN code */
+"use strict";
+var __defProp = Object.defineProperty;
+var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+var __getOwnPropNames = Object.getOwnPropertyNames;
+var __hasOwnProp = Object.prototype.hasOwnProperty;
+var __export = (target, all) => {
+  for (var name in all)
+    __defProp(target, name, { get: all[name], enumerable: true });
+};
+var __copyProps = (to, from, except, desc) => {
+  if (from && typeof from === "object" || typeof from === "function") {
+    for (let key of __getOwnPropNames(from))
+      if (!__hasOwnProp.call(to, key) && key !== except)
+        __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+  }
+  return to;
+};
+var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+var help_exports = {};
+__export(help_exports, {
+  COMMANDS: () => COMMANDS,
+  HELP: () => HELP
+});
+module.exports = __toCommonJS(help_exports);
 const COMMANDS = [
-  { command: 'help', write: false },
-  { command: 'getPins', write: false },
-  { command: 'getPin', write: true },
-  { command: 'createPin', write: true },
-  { command: 'updatePin', write: true },
-  { command: 'deletePin', write: true },
-  { command: 'refreshPins', write: false },
+  { command: "help", write: false },
+  { command: "getPins", write: false },
+  { command: "getPin", write: true },
+  { command: "createPin", write: true },
+  { command: "updatePin", write: true },
+  { command: "deletePin", write: true },
+  { command: "refreshPins", write: false }
 ];
-
 const HELP = `ioBroker.tedee: connects Tedee smart locks (Lock PRO, Lock GO) and keypads through the local API of the Tedee
 Bridge, without cloud. Every lock is the device tedee.0.<lockId> (a number; its name from the Tedee app is the device
 name). The lock is read and operated through states; the messages manage the PIN codes of the keypad.
@@ -65,5 +79,9 @@ How to talk to the user:
   write it into states, scripts, notes or logs.
 - "Is the door locked?": state 6 (or remote.open false) = locked; doorState says whether the door is closed. Times in
   local time.`;
-
-module.exports = { HELP, COMMANDS };
+// Annotate the CommonJS export names for ESM import in node:
+0 && (module.exports = {
+  COMMANDS,
+  HELP
+});
+//# sourceMappingURL=help.js.map

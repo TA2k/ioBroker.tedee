@@ -5,6 +5,7 @@
 
 *.code-workspace
 node_modules
+
 nbproject
 
 # npm package files

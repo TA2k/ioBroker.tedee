@@ -31,7 +31,30 @@ jobs:
           node-version: '24.x'
           # Uncomment the following line if your adapter cannot be installed using 'npm ci'
           # install-command: 'npm install'
+          type-checking: true
           lint: true
+
+  # build/ is committed, so the adapter can be installed from GitHub without a build step.
+  # It must match the TypeScript sources in src/.
+  check-build:
+    if: contains(github.event.head_commit.message, '[skip ci]') == false
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24.x'
+      - run: npm ci
+      - run: npm run build
+      - name: build/ matches src/
+        run: |
+          if [ -n "$(git status --porcelain -- build)" ]; then
+            git status --short -- build
+            echo "::error::build/ is outdated: run 'npm run build' and commit build/"
+            exit 1
+          fi
 
   # Runs adapter tests on all supported node versions and OSes
   adapter-tests:
@@ -51,13 +74,14 @@ jobs:
           os: ${{ matrix.os }}
           # Uncomment the following line if your adapter cannot be installed using 'npm ci'
           # install-command: 'npm install'
+          build: true
 
   # Deploys the final package to npm and creates a GitHub release
   # Uses npm trusted publishing (no npm token): the package must be linked once on npmjs.com
   # (package settings -> Trusted Publisher -> GitHub Actions, repository TA2k/ioBroker.tedee,
   # workflow test-and-release.yml), see https://docs.npmjs.com/trusted-publishers
   deploy:
-    needs: [check-and-lint, adapter-tests]
+    needs: [check-and-lint, check-build, adapter-tests]
 
     # Trigger this step only when a commit on any branch is tagged with a version number
     if: |
@@ -76,5 +100,6 @@ jobs:
       - uses: ioBroker/testing-action-deploy@v1
         with:
           node-version: '24.x'
+          build: true
           # no npm-token: trusted publishing is used
           github-token: ${{ secrets.GITHUB_TOKEN }}
