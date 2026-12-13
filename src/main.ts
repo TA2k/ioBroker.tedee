@@ -1,32 +1,51 @@
-'use strict';
-
 /*
  * Created with @iobroker/create-adapter v2.5.0
  */
 
 // The adapter-core module gives you access to the core ioBroker functions
 // you need to create an adapter
-const utils = require('@iobroker/adapter-core');
-const axios = require('axios').default;
-const crypto = require('node:crypto');
-const os = require('node:os');
-const http = require('node:http');
-const { setTimeout: wait } = require('node:timers/promises');
-const axiosRetry = require('axios-retry').default;
-const { PinManager, PinError } = require('./lib/pinManager');
-const { RequestQueue } = require('./lib/requestQueue');
-const { isUnreachable } = require('./lib/bridgeStatus');
-const { describeBleError } = require('./lib/bleError');
-const { HELP, COMMANDS } = require('./lib/help');
-const {
-  DEVICE_FIELDS,
-  SETTINGS_FIELDS,
+import * as utils from '@iobroker/adapter-core';
+import axios, { type AxiosError, type AxiosInstance, type AxiosRequestConfig, type AxiosResponse } from 'axios';
+import * as crypto from 'node:crypto';
+import * as http from 'node:http';
+import * as os from 'node:os';
+import { setTimeout as wait } from 'node:timers/promises';
+import { describeBleError } from './lib/bleError';
+import { isUnreachable } from './lib/bridgeStatus';
+import { COMMANDS, HELP } from './lib/help';
+import {
   BRIDGE_FIELDS,
+  DEVICE_FIELDS,
   DEVICE_TYPES,
+  type FieldDef,
+  genericField,
   IGNORED_KEYS,
   OBSOLETE_STATES,
-  genericField,
-} = require('./lib/objects');
+  SETTINGS_FIELDS,
+} from './lib/objects';
+import { type BridgeRequest, type PinAliasCache, PinError, PinManager } from './lib/pinManager';
+import { RequestQueue } from './lib/requestQueue';
+import { exponentialDelay, type RetryPolicy, sendWithRetry } from './lib/retry';
+
+/** Device of GET /lock */
+interface BridgeDevice {
+  id: number | string;
+  name?: string;
+  type?: number;
+  [key: string]: unknown;
+}
+
+/** Webhook body of the bridge */
+interface WebhookBody {
+  event?: string;
+  data?: Record<string, unknown>;
+}
+
+/** Callback registration of GET /callback */
+interface BridgeCallback {
+  id: number;
+  url: string;
+}
 
 /** Lock states after which the lock is open (remote.open = true) */
 const OPEN_STATES = [2, 3, 7, 8, 255];
@@ -34,10 +53,62 @@ const OPEN_STATES = [2, 3, 7, 8, 255];
 const LOCKED_STATE = 6;
 
 class Tedee extends utils.Adapter {
+  private readonly deviceArray: BridgeDevice[] = [];
+  private readonly userAgent: string;
+  readonly apiVersion = 'v1.0';
+  /** objects created/updated in this adapter run */
+  private readonly knownObjects = new Set<string>();
+  private readonly httpClient: AxiosInstance;
+  private readonly requestQueue = new RequestQueue();
+  /** null = not known yet */
+  private bridgeReachable: boolean | null = null;
+  /** running recovery after the bridge was unreachable */
+  private recovering: Promise<void> | null = null;
+  private updateTimeout: ioBroker.Timeout | undefined | null = null;
+  private refreshTimeout: ioBroker.Timeout | undefined | null = null;
+  private bridgeInfoTimeout: ioBroker.Timeout | undefined | null = null;
+  /** time of the last GET /bridge */
+  private lastBridgeInfo = 0;
+  /** polls in a row rejected with 401 */
+  private tokenErrors = 0;
+  private isUnloading = false;
+  private readonly pinManager: PinManager;
+  private callbackHost: string | undefined;
+  private webhookPort: number | undefined;
+  private webhookServer: http.Server | undefined;
+  /** time of the first webhook of this run */
+  private firstWebhook: number | undefined;
   /**
-   * @param {Partial<utils.AdapterOptions>} [options] adapter options
+   * Webhook "source" values of lock-status-changed events.
+   *
+   * Note: not documented in the Bridge API. Values determined with a Lock PRO,
+   * Keypad PRO and Bridge FW 2.2.48155. Unknown values are kept as raw number.
    */
-  constructor(options) {
+  private readonly actionSources: Record<number, string> = {
+    0: 'Manual (turned by hand)',
+    1: 'Button',
+    2: 'App / cloud API',
+    7: 'Auto pull spring',
+    10: 'Keypad',
+    18: 'Local Bridge API (e.g. ioBroker)',
+    20: 'Auto pull spring (local Bridge API)',
+    22: 'Keypad (pull spring)',
+    23: 'Fingerprint',
+    24: 'Fingerprint (pull spring)',
+  };
+  /** sources whose user_id is the PIN id on the lock */
+  private readonly pinSources = [10, 22];
+  /** PIN alias cache per lock */
+  readonly pinCache: Record<string, PinAliasCache> = {};
+  /** time of the last lastAction update per lock */
+  private readonly lastActionTime: Record<string, number> = {};
+  /** last lock state reported by a webhook, per lock */
+  private readonly lastLockState: Record<string, number> = {};
+
+  /**
+   * @param options adapter options
+   */
+  public constructor(options: Partial<utils.AdapterOptions> = {}) {
     super({
       ...options,
       name: 'tedee',
@@ -47,137 +118,102 @@ class Tedee extends utils.Adapter {
     this.on('stateChange', this.onStateChange.bind(this));
     this.on('unload', this.onUnload.bind(this));
     this.on('message', this.onMessage.bind(this));
-    this.deviceArray = [];
     this.userAgent = `ioBroker v${this.version}`;
-    this.apiVersion = 'v1.0';
-    /** @type {Set<string>} objects created/updated in this adapter run */
-    this.knownObjects = new Set();
 
     this.httpClient = axios.create({
       withCredentials: true,
       headers: { 'user-agent': this.userAgent },
       timeout: 3 * 60 * 1000, //3min client timeout
-      // @KI_HINWEIS: Node >= 19 keeps HTTP connections alive by default. The bridge closes idle
+      // Node >= 19 keeps HTTP connections alive by default. The bridge closes idle
       // connections, so the next request on a reused socket failed with ECONNRESET. Lock and PIN
       // commands are not retried, they failed completely. One connection per request avoids this.
       httpAgent: new http.Agent({ keepAlive: false }),
     });
-    //retry on 405-599 and timeout
-    //calculate a new header for each retry
-    // @KI_HINWEIS: Lock commands (lock/unlock/pull) set their own retry rule per request via
-    // the 'axios-retry' request option, see sendCommand. A 405/406 or a timeout after a command
-    // does not prove the motor did not move.
-
-    axiosRetry(this.httpClient, {
-      retries: 3,
-      // 503 = bridge busy, it asks for "Retry-After: 1"
-      retryDelay: (retryCount, error) =>
-        error.response && error.response.status === 503 ? 1000 : axiosRetry.exponentialDelay(retryCount, error),
-      onRetry: (retryCount, err, cfg) => {
-        if (err.response && err.response.status === 503) {
-          // bridge busy (e.g. Tedee app or another system), normal operation
-          this.log.debug(`Bridge busy, retrying ${cfg.url} in 1 s`);
-        } else if (err.response) {
-          this.log.warn(`Retrying request to ${cfg.url} after ${err.response.status} ${err.response.statusText}`);
-        } else if (isUnreachable(err) || err.code === 'ECONNRESET') {
-          // unreachable: reported once by setBridgeReachable(); reset: the busy bridge dropped a
-          // waiting connection (Bridge API 1.20), normal operation like 503
-          this.log.debug(`Retrying request to ${cfg.url} after ${err.code}`);
-        } else {
-          this.log.warn(`Retrying request to ${cfg.url} after ${err.code}`);
-        }
-        if (cfg.headers) {
-          cfg.headers.api_token = this.hashedAPIKey();
-        }
-      },
-      retryCondition: (error) => {
-        return (
-          error.code !== 'ECONNABORTED' &&
-          (!error.response || (error.response.status >= 405 && error.response.status <= 599))
-        );
-      },
-    });
-    // @KI_HINWEIS: the bridge handles one request at a time and rejects parallel connections
-    // with 503. All requests (polling, commands, PINs, webhooks) go through one queue,
-    // commands (config.priority) are served first.
-    this.requestQueue = new RequestQueue();
-    /**
-     * Sends a request to the bridge through the request queue.
-     *
-     * @param {import('axios').AxiosRequestConfig & { priority?: boolean }} config request
-     * @returns {Promise<import('axios').AxiosResponse>} response
-     */
-    this.requestClient = (config) => {
-      const { priority, ...request } = config;
-      return this.requestQueue
-        .run(() => this.httpClient(request), priority)
-        .then(
-          (res) => {
-            this.setBridgeReachable(true);
-            return res;
-          },
-          (error) => {
-            if (isUnreachable(error)) {
-              this.setBridgeReachable(false, error);
-            }
-            throw error;
-          },
-        );
-    };
-    /** @type {boolean | null} null = not known yet */
-    this.bridgeReachable = null;
-    /** @type {Promise<void> | null} running recovery after the bridge was unreachable */
-    this.recovering = null;
-    this.updateTimeout = null;
-    /** @type {ioBroker.Timeout | undefined | null} */
-    this.bridgeInfoTimeout = null;
-    /** time of the last GET /bridge */
-    this.lastBridgeInfo = 0;
-    /** polls in a row rejected with 401 */
-    this.tokenErrors = 0;
-    this.isUnloading = false;
     this.pinManager = new PinManager(this);
-    this.session = {};
-    /**
-     * Webhook "source" values of lock-status-changed events.
-     *
-     * Note: not documented in the Bridge API. Values determined with a Lock PRO,
-     * Keypad PRO and Bridge FW 2.2.48155. Unknown values are kept as raw number.
-     *
-     * @type {Record<number, string>}
-     */
-    this.actionSources = {
-      0: 'Manual (turned by hand)',
-      1: 'Button',
-      2: 'App / cloud API',
-      7: 'Auto pull spring',
-      10: 'Keypad',
-      18: 'Local Bridge API (e.g. ioBroker)',
-      20: 'Auto pull spring (local Bridge API)',
-      22: 'Keypad (pull spring)',
-      23: 'Fingerprint',
-      24: 'Fingerprint (pull spring)',
-    };
-    /** sources whose user_id is the PIN id on the lock */
-    this.pinSources = [10, 22];
-    /**
-     * PIN alias cache per lock.
-     *
-     * @type {Record<string, {listVersion: number, aliases: Record<number, string>, supported: boolean, loading: Promise<void> | null}>}
-     */
-    this.pinCache = {};
-    /** @type {Record<string, number>} time of the last lastAction update per lock */
-    this.lastActionTime = {};
-    /** @type {Record<string, number>} last lock state reported by a webhook, per lock */
-    this.lastLockState = {};
   }
+
+  /**
+   * Default retry rule: repeat on 405-599 and network errors, not after a timeout.
+   * Lock commands (lock/unlock/pull) and PIN changes set their own rule per request
+   * (retryPolicy), a 405/406 or a timeout after a command does not prove the motor did not move.
+   */
+  private readonly defaultRetry: RetryPolicy = {
+    retries: 3,
+    retryCondition: (error) =>
+      error.code !== 'ECONNABORTED' &&
+      (!error.response || (error.response.status >= 405 && error.response.status <= 599)),
+    // 503 = bridge busy, it asks for "Retry-After: 1"
+    retryDelay: (attempt, error) => (error.response?.status === 503 ? 1000 : exponentialDelay(attempt, error)),
+  };
+
+  /**
+   * Logs a repetition and calculates a new token for it (the token contains a timestamp).
+   *
+   * @param _attempt repetition, counts from 1
+   * @param err error of the previous attempt
+   * @param cfg request of the next attempt
+   */
+  private onRetry(_attempt: number, err: AxiosError, cfg: AxiosRequestConfig): void {
+    if (err.response && err.response.status === 503) {
+      // bridge busy (e.g. Tedee app or another system), normal operation
+      this.log.debug(`Bridge busy, retrying ${cfg.url} in 1 s`);
+    } else if (err.response) {
+      this.log.warn(`Retrying request to ${cfg.url} after ${err.response.status} ${err.response.statusText}`);
+    } else if (isUnreachable(err) || err.code === 'ECONNRESET') {
+      // unreachable: reported once by setBridgeReachable(); reset: the busy bridge dropped a
+      // waiting connection (Bridge API 1.20), normal operation like 503
+      this.log.debug(`Retrying request to ${cfg.url} after ${err.code}`);
+    } else {
+      this.log.warn(`Retrying request to ${cfg.url} after ${err.code}`);
+    }
+    if (cfg.headers) {
+      cfg.headers = { ...cfg.headers, api_token: this.hashedAPIKey() };
+    }
+  }
+
+  /**
+   * Sends a request to the bridge through the request queue.
+   * The bridge handles one request at a time and rejects parallel connections
+   * with 503. All requests (polling, commands, PINs, webhooks) go through one queue,
+   * commands (config.priority) are served first.
+   *
+   * @param config request
+   * @returns response
+   */
+  readonly requestClient = (config: BridgeRequest): Promise<AxiosResponse> => {
+    const { priority, retryPolicy, ...request } = config;
+    const policy = { ...this.defaultRetry, ...retryPolicy };
+    return this.requestQueue
+      .run(
+        () =>
+          sendWithRetry(
+            (req) => this.httpClient(req),
+            request,
+            policy,
+            (attempt, err, cfg) => this.onRetry(attempt, err, cfg),
+          ),
+        priority,
+      )
+      .then(
+        (res) => {
+          this.setBridgeReachable(true);
+          return res;
+        },
+        (error: AxiosError) => {
+          if (isUnreachable(error)) {
+            this.setBridgeReachable(false, error);
+          }
+          throw error;
+        },
+      );
+  };
 
   /**
    * Is called when databases are connected and adapter received configuration.
    */
-  async onReady() {
+  private async onReady(): Promise<void> {
     // Reset the connection indicator during startup
-    this.setState('info.connection', false, true);
+    await this.setState('info.connection', false, true);
     if (this.config.interval < 1) {
       this.log.info('Set interval to minimum 1');
       this.config.interval = 1;
@@ -200,7 +236,7 @@ class Tedee extends utils.Adapter {
     await this.startWebhooks();
     this.scheduleUpdate();
     if (this.config.pinManagement) {
-      this.pinManager.start().catch((e) => this.log.warn(`PIN management: ${e.message}`));
+      this.pinManager.start().catch((e: Error) => this.log.warn(`PIN management: ${e.message}`));
     } else {
       await this.removePinObjects();
     }
@@ -209,9 +245,8 @@ class Tedee extends utils.Adapter {
   /**
    * Removes the pins channels if PIN management is switched off.
    *
-   * @returns {Promise<void>}
    */
-  async removePinObjects() {
+  private async removePinObjects(): Promise<void> {
     const prefix = `${this.namespace}.`;
     const channels = await this.getObjectViewAsync('system', 'channel', {
       startkey: prefix,
@@ -227,17 +262,16 @@ class Tedee extends utils.Adapter {
   /**
    * Handles sendTo commands (PIN management).
    *
-   * @param {ioBroker.Message} obj message
-   * @returns {Promise<void>}
+   * @param obj message
    */
-  async onMessage(obj) {
+  private async onMessage(obj: ioBroker.Message): Promise<void> {
     if (!obj || !obj.command) {
       return;
     }
     /**
-     * @param {object} result answer for the caller
+     * @param result answer for the caller
      */
-    const reply = (result) => {
+    const reply = (result: object): void => {
       if (obj.callback) {
         this.sendTo(obj.from, obj.command, result, obj.callback);
       }
@@ -256,15 +290,10 @@ class Tedee extends utils.Adapter {
       return;
     }
     try {
-      reply(
-        await this.pinManager.handleCommand(
-          obj.command,
-          /** @type {import('./lib/pinManager').PinCommand & import('./lib/pinManager').PinInput} */ (obj.message),
-        ),
-      );
+      reply(await this.pinManager.handleCommand(obj.command, obj.message));
     } catch (error) {
-      // @KI_HINWEIS: only the error message is returned/logged, never the request (it may contain the PIN code)
-      const message = error instanceof PinError ? error.message : `internal error: ${error.message}`;
+      // only the error message is returned/logged, never the request (it may contain the PIN code)
+      const message = error instanceof PinError ? error.message : `internal error: ${(error as Error).message}`;
       this.log.warn(`${obj.command}: ${message}`);
       reply({ error: message });
     }
@@ -277,9 +306,8 @@ class Tedee extends utils.Adapter {
    * local API request at a time, so a new poll must not start before the previous
    * one (incl. retries, up to 3 min timeout) has finished.
    *
-   * @returns {void}
    */
-  scheduleUpdate() {
+  private scheduleUpdate(): void {
     if (this.isUnloading) {
       return;
     }
@@ -299,9 +327,9 @@ class Tedee extends utils.Adapter {
    * Note: this.host is the ioBroker host *name* (e.g. "iobroker"), which the
    * bridge usually cannot resolve. Webhooks were registered but never delivered.
    *
-   * @returns {string | null} host part for the callback URL or null if none was found
+   * @returns host part for the callback URL or null if none was found
    */
-  getCallbackHost() {
+  private getCallbackHost(): string | null {
     const configured = (this.config.callbackHost || '').toString().trim();
     if (configured) {
       if (configured.includes(':') && !configured.startsWith('[')) {
@@ -326,9 +354,8 @@ class Tedee extends utils.Adapter {
    * Reads GET /bridge (name, firmware, WiFi, cloud connection) and updates the bridge device.
    * Runs at start, every hour and after the bridge has restarted (e.g. firmware update).
    *
-   * @returns {Promise<void>}
    */
-  async updateBridgeInfo() {
+  private async updateBridgeInfo(): Promise<void> {
     this.lastBridgeInfo = Date.now();
     await this.requestClient({
       method: 'get',
@@ -343,30 +370,29 @@ class Tedee extends utils.Adapter {
         await this.ensureDevice('bridge', res.data.name || 'Bridge', {}, true);
         await this.writeFields('bridge', res.data, BRIDGE_FIELDS);
       })
-      .catch((error) => this.logRequestError(error, 'Bridge info'));
+      .catch((error: AxiosError) => this.logRequestError(error, 'Bridge info'));
   }
 
   /**
    * Reads the bridge info again a few seconds after the bridge reported a new cloud connection,
    * which happens after every restart (firmware update). Several events within that time read once.
    */
-  scheduleBridgeInfo() {
+  private scheduleBridgeInfo(): void {
     if (this.isUnloading) {
       return;
     }
     this.bridgeInfoTimeout && this.clearTimeout(this.bridgeInfoTimeout);
     this.bridgeInfoTimeout = this.setTimeout(() => {
       this.bridgeInfoTimeout = null;
-      this.updateBridgeInfo();
+      void this.updateBridgeInfo();
     }, 10 * 1000);
   }
 
   /**
    * Reads the bridge and all locks and creates/updates their objects.
    *
-   * @returns {Promise<void>}
    */
-  async getDeviceList() {
+  private async getDeviceList(): Promise<void> {
     this.log.info(`Getting devices from bridge ${this.config.bridgeip}`);
     await this.updateBridgeInfo();
     if (this.bridgeReachable === false) {
@@ -385,12 +411,12 @@ class Tedee extends utils.Adapter {
         this.log.debug(JSON.stringify(res.data));
         this.log.info(`Found ${res.data.length} devices`);
 
-        for (const device of res.data) {
+        for (const device of res.data as BridgeDevice[]) {
           const id = device.id.toString().replace(this.FORBIDDEN_CHARS, '_');
           this.deviceArray.push(device);
           await this.ensureDevice(
             id,
-            device.name || `${DEVICE_TYPES[device.type] || 'Device'} ${id}`,
+            device.name || `${DEVICE_TYPES[device.type ?? -1] || 'Device'} ${id}`,
             { type: device.type },
             true,
           );
@@ -401,34 +427,33 @@ class Tedee extends utils.Adapter {
               // the PIN manager loads the complete list incl. aliases after the webhooks are registered
               this.pinManager.addLock(id);
             } else if (this.config.loadPinAliases !== false) {
-              this.loadPinAliases(id).catch((e) => this.log.debug(`PIN list: ${e}`));
+              this.loadPinAliases(id).catch((e: unknown) => this.log.debug(`PIN list: ${String(e)}`));
             }
           }
           await this.writeDevice(id, device);
         }
       })
-      .catch((error) => this.logRequestError(error, 'Lock list'));
+      .catch((error: AxiosError) => this.logRequestError(error, 'Lock list'));
   }
 
   /**
    * Removes objects of older adapter versions and converts locks/keypads from channel to device.
    *
-   * @returns {Promise<void>}
    */
-  async migrateObjects() {
+  private async migrateObjects(): Promise<void> {
     const prefix = `${this.namespace}.`;
-    let objects;
+    let objects: Record<string, ioBroker.Object>;
     try {
       objects = await this.getAdapterObjectsAsync();
     } catch (error) {
-      this.log.warn(`Cannot read objects for migration: ${error.message}`);
+      this.log.warn(`Cannot read objects for migration: ${(error as Error).message}`);
       return;
     }
     for (const [fullId, obj] of Object.entries(objects)) {
       const id = fullId.substring(prefix.length);
       const parts = id.split('.');
       if (parts.length === 1 && obj.type === 'channel' && id !== 'info') {
-        // @KI_HINWEIS: up to 0.4.x json2iob turned the lock/bridge objects into channels without name.
+        // up to 0.4.x json2iob turned the lock/bridge objects into channels without name.
         // Keypads only exist from webhooks, their name comes from the old deviceType state.
         const typeState = await this.getStateAsync(`${id}.deviceType`).catch(() => null);
         const type = typeState ? Number(typeState.val) : NaN;
@@ -457,13 +482,17 @@ class Tedee extends utils.Adapter {
   /**
    * Creates or updates a device object.
    *
-   * @param {string} id device id
-   * @param {string} name name of the device
-   * @param {Record<string, unknown>} native native part
-   * @param {boolean} [rename] true: set the name even if the object exists (name from the bridge)
-   * @returns {Promise<void>}
+   * @param id device id
+   * @param name name of the device
+   * @param native native part
+   * @param rename true: set the name even if the object exists (name from the bridge)
    */
-  async ensureDevice(id, name, native, rename) {
+  private async ensureDevice(
+    id: string,
+    name: ioBroker.StringOrTranslated,
+    native: Record<string, unknown>,
+    rename?: boolean,
+  ): Promise<void> {
     if (this.knownObjects.has(id) && !rename) {
       return;
     }
@@ -482,11 +511,10 @@ class Tedee extends utils.Adapter {
   /**
    * Creates an object once per adapter run (extendObject keeps user changes like custom settings).
    *
-   * @param {string} id object id
-   * @param {ioBroker.SettableObject} obj object definition
-   * @returns {Promise<void>}
+   * @param id object id
+   * @param obj object definition
    */
-  async ensureObject(id, obj) {
+  private async ensureObject(id: string, obj: ioBroker.PartialObject): Promise<void> {
     if (this.knownObjects.has(id)) {
       return;
     }
@@ -495,15 +523,18 @@ class Tedee extends utils.Adapter {
   }
 
   /**
-   * Writes API data as states. Objects follow lib/objects.js, unknown fields of newer
+   * Writes API data as states. Objects follow lib/objects.ts, unknown fields of newer
    * firmware get a generic object. Values are only written when they changed.
    *
-   * @param {string} base object id of the device or channel
-   * @param {Record<string, unknown>} data API data
-   * @param {Record<string, import('./lib/objects').FieldDef>} fields definitions for this level
-   * @returns {Promise<void>}
+   * @param base object id of the device or channel
+   * @param data API data
+   * @param fields definitions for this level
    */
-  async writeFields(base, data, fields) {
+  private async writeFields(
+    base: string,
+    data: Record<string, unknown>,
+    fields: Record<string, FieldDef>,
+  ): Promise<void> {
     for (const [key, value] of Object.entries(data)) {
       if (value == null || IGNORED_KEYS.has(key)) {
         continue;
@@ -514,11 +545,7 @@ class Tedee extends utils.Adapter {
           common: { name: 'Device settings (change them in the Tedee app)' },
           native: {},
         });
-        await this.writeFields(
-          `${base}.deviceSettings`,
-          /** @type {Record<string, unknown>} */ (value),
-          SETTINGS_FIELDS,
-        );
+        await this.writeFields(`${base}.deviceSettings`, value as Record<string, unknown>, SETTINGS_FIELDS);
         continue;
       }
       const def = fields[key] || genericField(key, value);
@@ -527,7 +554,7 @@ class Tedee extends utils.Adapter {
       }
       const id = `${base}.${key.replace(this.FORBIDDEN_CHARS, '_')}`;
       await this.ensureObject(id, { type: 'state', common: this.fieldCommon(def), native: {} });
-      const val = def.convert ? def.convert(value) : /** @type {ioBroker.StateValue} */ (value);
+      const val = def.convert ? def.convert(value) : (value as ioBroker.StateValue);
       await this.setStateChangedAsync(id, val, true);
     }
   }
@@ -535,12 +562,11 @@ class Tedee extends utils.Adapter {
   /**
    * Builds common of a read-only state from a field definition.
    *
-   * @param {import('./lib/objects').FieldDef} def field definition
-   * @returns {ioBroker.StateCommon} common
+   * @param def field definition
+   * @returns common
    */
-  fieldCommon(def) {
-    /** @type {ioBroker.StateCommon} */
-    const common = { name: def.name, type: def.type, role: def.role, read: true, write: false };
+  private fieldCommon(def: FieldDef): ioBroker.StateCommon {
+    const common: ioBroker.StateCommon = { name: def.name, type: def.type, role: def.role, read: true, write: false };
     if (def.unit) {
       common.unit = def.unit;
     }
@@ -553,11 +579,10 @@ class Tedee extends utils.Adapter {
   /**
    * Writes the data of a lock or keypad and keeps remote.open in sync with the lock state.
    *
-   * @param {string} id device id
-   * @param {Record<string, unknown>} data data of GET /lock or a webhook
-   * @returns {Promise<void>}
+   * @param id device id
+   * @param data data of GET /lock or a webhook
    */
-  async writeDevice(id, data) {
+  private async writeDevice(id: string, data: Record<string, unknown>): Promise<void> {
     await this.writeFields(id, data, DEVICE_FIELDS);
     if (typeof data.state === 'number' && this.knownObjects.has(`${id}.remote.open`)) {
       if (OPEN_STATES.includes(data.state)) {
@@ -571,14 +596,12 @@ class Tedee extends utils.Adapter {
   /**
    * Creates the command states of a lock.
    *
-   * @param {string} id device id
-   * @returns {Promise<void>}
+   * @param id device id
    */
-  async createRemoteObjects(id) {
+  private async createRemoteObjects(id: string): Promise<void> {
     await this.ensureObject(`${id}.remote`, { type: 'channel', common: { name: 'Commands' }, native: {} });
-    /** @type {Record<string, ioBroker.StateCommon>} */
-    const remotes = {
-      // @KI_HINWEIS: ioBroker role switch.lock means true = open/unlocked, false = locked.
+    const remotes: Record<string, ioBroker.StateCommon> = {
+      // ioBroker role switch.lock means true = open/unlocked, false = locked.
       // Together with button.open.door this is the "lock" template of the type-detector (Alexa, HomeKit, Material).
       open: {
         name: 'Unlock (true) / lock (false)',
@@ -613,9 +636,8 @@ class Tedee extends utils.Adapter {
   /**
    * Starts the local webhook server and registers it at the bridge.
    *
-   * @returns {Promise<void>}
    */
-  async startWebhooks() {
+  private async startWebhooks(): Promise<void> {
     const port = await this.getPortAsync(29170);
     const host = this.getCallbackHost();
     if (!host) {
@@ -625,11 +647,11 @@ class Tedee extends utils.Adapter {
       return;
     }
     this.callbackHost = host;
-    // @KI_HINWEIS: plain node:http instead of express/body-parser. The bridge only POSTs small
+    // plain node:http instead of express/body-parser. The bridge only POSTs small
     // JSON bodies to one path, a framework adds ~60 packages and regular security updates for nothing.
     this.webhookServer = http.createServer((req, res) => this.onWebhookRequest(req, res));
     this.webhookServer.on('error', (error) => this.log.error(`Webhook server: ${error.message}`));
-    // @KI_HINWEIS: no listen host -> Node binds to "::" (dual stack), so IPv4 and IPv6 callbacks both arrive.
+    // no listen host -> Node binds to "::" (dual stack), so IPv4 and IPv6 callbacks both arrive.
     this.webhookServer.listen(port, () => {
       this.log.info(`Webhooks listening on port ${port} (IPv4 + IPv6)`);
     });
@@ -640,9 +662,8 @@ class Tedee extends utils.Adapter {
   /**
    * Removes old registrations of this adapter and registers the webhook at the bridge.
    *
-   * @returns {Promise<void>}
    */
-  async registerWebhook() {
+  private async registerWebhook(): Promise<void> {
     const host = this.callbackHost;
     const port = this.webhookPort;
     //receive list of webhooks
@@ -669,11 +690,11 @@ class Tedee extends utils.Adapter {
         headers: [],
       },
     })
-      .then(async (res) => {
+      .then((res) => {
         this.log.debug(JSON.stringify(res.data));
         this.log.info('Webhook registered');
       })
-      .catch((error) => {
+      .catch((error: AxiosError) => {
         if (isUnreachable(error)) {
           // already reported, registered again when the bridge is back
           return;
@@ -687,18 +708,17 @@ class Tedee extends utils.Adapter {
    * Handles a request of the bridge on the webhook server.
    * Only `POST /webhook` with a JSON body (max. 64 kB) is accepted.
    *
-   * @param {import('node:http').IncomingMessage} req incoming request
-   * @param {import('node:http').ServerResponse} res response
+   * @param req incoming request
+   * @param res response
    */
-  onWebhookRequest(req, res) {
+  private onWebhookRequest(req: http.IncomingMessage, res: http.ServerResponse): void {
     if (req.method !== 'POST' || (req.url || '').split('?')[0] !== '/webhook') {
       res.writeHead(404).end();
       return;
     }
-    /** @type {Buffer[]} */
-    const chunks = [];
+    const chunks: Buffer[] = [];
     let size = 0;
-    req.on('data', (chunk) => {
+    req.on('data', (chunk: Buffer) => {
       size += chunk.length;
       if (size > 65536) {
         res.writeHead(413).end();
@@ -712,29 +732,28 @@ class Tedee extends utils.Adapter {
       if (res.writableEnded) {
         return;
       }
-      // @KI_HINWEIS: answer first. The bridge handles one request at a time and waits for
+      // answer first. The bridge handles one request at a time and waits for
       // this response, so a PIN list request inside the handler would block both sides.
       res.writeHead(200, { 'Content-Type': 'text/plain' }).end('OK');
       const raw = Buffer.concat(chunks).toString('utf8');
       this.log.debug(raw);
-      let body;
+      let body: WebhookBody;
       try {
         body = raw ? JSON.parse(raw) : {};
       } catch (error) {
-        this.log.warn(`Invalid webhook payload: ${error}`);
+        this.log.warn(`Invalid webhook payload: ${String(error)}`);
         return;
       }
-      this.handleWebhook(body).catch((error) => this.log.warn(`Webhook: ${error.message}`));
+      this.handleWebhook(body).catch((error: Error) => this.log.warn(`Webhook: ${error.message}`));
     });
   }
 
   /**
    * Processes a webhook event of the bridge.
    *
-   * @param {{ event?: string, data?: Record<string, unknown> }} body parsed webhook body
-   * @returns {Promise<void>}
+   * @param body parsed webhook body
    */
-  async handleWebhook(body) {
+  private async handleWebhook(body: WebhookBody): Promise<void> {
     if (this.firstWebhook == null) {
       this.firstWebhook = Date.now();
       this.log.info('Webhook connected successfully');
@@ -743,14 +762,15 @@ class Tedee extends utils.Adapter {
       return;
     }
     const data = body.data;
-    if (data.deviceId) {
-      const deviceId = String(data.deviceId).replace(this.FORBIDDEN_CHARS, '_');
+    const rawId = data.deviceId;
+    if (rawId && (typeof rawId === 'number' || typeof rawId === 'string')) {
+      const deviceId = String(rawId).replace(this.FORBIDDEN_CHARS, '_');
       // keypads are not part of GET /lock, they appear with their first webhook (e.g. battery level)
       const type = Number(data.deviceType);
       await this.ensureDevice(deviceId, `${DEVICE_TYPES[type] || 'Device'} ${deviceId}`, { type });
       await this.writeDevice(deviceId, data);
       if (body.event === 'lock-status-changed') {
-        await this.handleLastAction(deviceId, data).catch((e) => this.log.warn(`lastAction: ${e}`));
+        await this.handleLastAction(deviceId, data).catch((e: unknown) => this.log.warn(`lastAction: ${String(e)}`));
       }
     } else {
       await this.writeFields('bridge', data, BRIDGE_FIELDS);
@@ -766,10 +786,10 @@ class Tedee extends utils.Adapter {
    * Matches callbacks pointing to "/webhook" on our callback host (any port, so
    * stale registrations from a previous port are removed as well).
    *
-   * @param {string} url callback URL as returned by GET /callback
-   * @returns {boolean} true if the callback was registered by this adapter
+   * @param url callback URL as returned by GET /callback
+   * @returns true if the callback was registered by this adapter
    */
-  isOwnWebhook(url) {
+  private isOwnWebhook(url: string): boolean {
     if (!url || !this.callbackHost) {
       return false;
     }
@@ -787,9 +807,8 @@ class Tedee extends utils.Adapter {
    * Note: previously every callback on the bridge was deleted, which also
    * removed webhooks of other integrations (e.g. Home Assistant) on each adapter start/stop.
    *
-   * @returns {Promise<void>}
    */
-  async cleanWebhooks() {
+  private async cleanWebhooks(): Promise<void> {
     if (!this.config.bridgeip || !this.config.token) {
       return;
     }
@@ -806,7 +825,7 @@ class Tedee extends utils.Adapter {
     })
       .then(async (res) => {
         this.log.debug(JSON.stringify(res.data));
-        const webhooks = Array.isArray(res.data) ? res.data : [];
+        const webhooks: BridgeCallback[] = Array.isArray(res.data) ? res.data : [];
         for (const webhook of webhooks) {
           if (!this.isOwnWebhook(webhook.url)) {
             this.log.debug(`Keeping foreign webhook ${webhook.id} ${webhook.url}`);
@@ -827,25 +846,29 @@ class Tedee extends utils.Adapter {
               this.log.debug(JSON.stringify(res.data));
               this.log.info('Webhook deleted');
             })
-            .catch((error) => this.logRequestError(error, 'Delete webhook'));
+            .catch((error: AxiosError) => this.logRequestError(error, 'Delete webhook'));
         }
       })
-      .catch((error) => this.logRequestError(error, 'Webhook list'));
+      .catch((error: AxiosError) => this.logRequestError(error, 'Webhook list'));
   }
   /**
    * Creates the lastAction channel of a lock.
    *
-   * @param {string} id device id
-   * @returns {Promise<void>}
+   * @param id device id
    */
-  async createLastActionObjects(id) {
+  private async createLastActionObjects(id: string): Promise<void> {
     await this.extendObjectAsync(`${id}.lastAction`, {
       type: 'channel',
       common: { name: 'Last action (who / how the lock was operated)' },
       native: {},
     });
-    /** @type {Array<{id: string, name: string, type: ioBroker.CommonType, role: string, states?: Record<number, string>}>} */
-    const lastActionStates = [
+    const lastActionStates: {
+      id: string;
+      name: string;
+      type: ioBroker.CommonType;
+      role: string;
+      states?: Record<number, string>;
+    }[] = [
       { id: 'action', name: 'Action', type: 'string', role: 'text' },
       { id: 'source', name: 'Source (how)', type: 'number', role: 'value', states: this.actionSources },
       { id: 'sourceName', name: 'Source name', type: 'string', role: 'text' },
@@ -875,33 +898,33 @@ class Tedee extends utils.Adapter {
    * Turning the knob by hand (source 0) has no motor states 4/5/8, the lock reports the
    * end state directly: 6 = locked, 2 = unlocked, 7 = pulled.
    *
-   * @param {string} id device id
-   * @param {{state?: number, source?: number, user_id?: number}} data webhook data
-   * @returns {Promise<void>}
+   * @param id device id
+   * @param data webhook data
    */
-  async handleLastAction(id, data) {
+  private async handleLastAction(id: string, data: Record<string, unknown>): Promise<void> {
     if (!data || data.state == null || data.source == null) {
       return;
     }
     const now = Date.now();
     const recent = now - (this.lastActionTime[id] || 0) < 15 * 1000;
     const previous = this.lastLockState[id];
-    this.lastLockState[id] = data.state;
-    let action = null;
-    if (data.state === 4) {
+    const state = Number(data.state);
+    this.lastLockState[id] = state;
+    let action: string | null = null;
+    if (state === 4) {
       action = 'unlock';
-    } else if (data.state === 5) {
+    } else if (state === 5) {
       action = 'lock';
-    } else if (data.state === 8 && !recent) {
+    } else if (state === 8 && !recent) {
       action = 'pull';
-    } else if (Number(data.source) === 0 && data.state !== previous) {
-      // @KI_HINWEIS: manual operation, determined on a Lock PRO (FW 2.4.48154). 2 after a pull (7)
+    } else if (Number(data.source) === 0 && state !== previous) {
+      // manual operation, determined on a Lock PRO (FW 2.4.48154). 2 after a pull (7)
       // is the spring returning, not an unlock; 3 (partially open) is only an intermediate state.
-      if (data.state === 6) {
+      if (state === 6) {
         action = 'lock';
-      } else if (data.state === 2 && previous !== 7 && previous !== 8) {
+      } else if (state === 2 && previous !== 7 && previous !== 8) {
         action = 'unlock';
-      } else if (data.state === 7) {
+      } else if (state === 7) {
         action = 'pull';
       }
     }
@@ -928,14 +951,14 @@ class Tedee extends utils.Adapter {
   /**
    * Returns the alias of a PIN, reloads the PIN list once if the id is unknown.
    *
-   * @param {string} id device id
-   * @param {number} pinId PIN id (user_id of the webhook)
-   * @returns {Promise<string>} alias of the PIN or empty string if unknown
+   * @param id device id
+   * @param pinId PIN id (user_id of the webhook)
+   * @returns alias of the PIN or empty string if unknown
    */
-  async getPinAlias(id, pinId) {
+  private async getPinAlias(id: string, pinId: number): Promise<string> {
     let cache = this.pinCache[id];
     if (!cache || cache.aliases[pinId] == null) {
-      await this.loadPinAliases(id).catch((e) => this.log.debug(`PIN list: ${e}`));
+      await this.loadPinAliases(id).catch((e: unknown) => this.log.debug(`PIN list: ${String(e)}`));
       cache = this.pinCache[id];
     }
     return (cache && cache.aliases[pinId]) || '';
@@ -948,10 +971,9 @@ class Tedee extends utils.Adapter {
    * Note: the bridge reads the list via BLE (~5 PINs per second) and is blocked
    * meanwhile. Therefore only loaded on start and when an unknown PIN id shows up.
    *
-   * @param {string} id device id
-   * @returns {Promise<void>}
+   * @param id device id
    */
-  async loadPinAliases(id) {
+  private async loadPinAliases(id: string): Promise<void> {
     if (!this.pinCache[id]) {
       this.pinCache[id] = { listVersion: 0, aliases: {}, supported: true, loading: null };
     }
@@ -975,9 +997,8 @@ class Tedee extends utils.Adapter {
         if (res.status === 304) {
           return;
         }
-        const pins = res.data && Array.isArray(res.data.pins) ? res.data.pins : [];
-        /** @type {Record<number, string>} */
-        const aliases = {};
+        const pins: { id?: number; alias?: string }[] = res.data && Array.isArray(res.data.pins) ? res.data.pins : [];
+        const aliases: Record<number, string> = {};
         for (const pin of pins) {
           if (pin && pin.id != null) {
             aliases[pin.id] = pin.alias || '';
@@ -987,15 +1008,15 @@ class Tedee extends utils.Adapter {
         cache.listVersion = Number(res.data.listVersion) || 0;
         this.log.info(`Loaded ${pins.length} PIN aliases for lock ${id}`);
       })
-      .catch((error) => {
-        const status = error.response && error.response.status;
+      .catch((error: AxiosError) => {
+        const status = error.response?.status;
         if (status === 400 || status === 404) {
           // bridge firmware without PIN API (< v1.19)
           cache.supported = false;
           this.log.info('Bridge does not support the PIN API, lastAction.pinAlias stays empty');
           return;
         }
-        this.log.debug(`Could not load PIN list: ${error}`);
+        this.log.debug(`Could not load PIN list: ${String(error)}`);
       })
       .finally(() => {
         cache.loading = null;
@@ -1006,10 +1027,11 @@ class Tedee extends utils.Adapter {
   /**
    * Tracks whether the bridge answers and reports changes once instead of on every request.
    *
-   * @param {boolean} reachable true: the bridge answered a request
-   * @param {{ code?: string }} [error] network error if not reachable
+   * @param reachable true: the bridge answered a request
+   * @param error network error if not reachable
+   * @param error.code error code, e.g. ECONNREFUSED
    */
-  setBridgeReachable(reachable, error) {
+  private setBridgeReachable(reachable: boolean, error?: { code?: string }): void {
     const before = this.bridgeReachable;
     this.bridgeReachable = reachable;
     this.setStateChanged('info.connection', reachable, true);
@@ -1021,7 +1043,7 @@ class Tedee extends utils.Adapter {
       return;
     }
     if (before !== false && !this.isUnloading) {
-      // @KI_HINWEIS: one clear message instead of a warning per retry. Typical cause in the
+      // one clear message instead of a warning per retry. Typical cause in the
       // forum: the router gave the bridge a new IP address, the adapter still uses the old one.
       this.log.error(
         `Bridge not reachable at ${this.config.bridgeip} (${(error && error.code) || 'no answer'}). ` +
@@ -1035,7 +1057,7 @@ class Tedee extends utils.Adapter {
   /**
    * Catches up on what failed while the bridge was unreachable: device list, webhook, PINs.
    */
-  onBridgeBack() {
+  private onBridgeBack(): void {
     if (this.recovering) {
       return;
     }
@@ -1049,11 +1071,13 @@ class Tedee extends utils.Adapter {
       }
       if (this.config.pinManagement) {
         for (const lockId of Object.keys(this.pinManager.locks)) {
-          await this.pinManager.load(lockId, false).catch((e) => this.logRequestError(e, `PIN list ${lockId}`, 'warn'));
+          await this.pinManager
+            .load(lockId, false)
+            .catch((e: AxiosError) => this.logRequestError(e, `PIN list ${lockId}`, 'warn'));
         }
       }
     })()
-      .catch((e) => this.log.warn(`Bridge reconnect: ${e.message}`))
+      .catch((e: Error) => this.log.warn(`Bridge reconnect: ${e.message}`))
       .finally(() => {
         this.recovering = null;
       });
@@ -1062,24 +1086,36 @@ class Tedee extends utils.Adapter {
   /**
    * Logs a failed request. "Bridge not reachable" is reported once by setBridgeReachable().
    *
-   * @param {{ message?: string, code?: string, response?: { data?: unknown } } | undefined} error axios error
-   * @param {string} context what was requested
-   * @param {'error' | 'warn'} [level] log level
+   * @param error axios error
+   * @param context what was requested
+   * @param level log level
    */
-  logRequestError(error, context, level = 'error') {
+  private logRequestError(error: AxiosError | undefined, context: string, level: 'error' | 'warn' = 'error'): void {
     if (isUnreachable(error)) {
-      this.log.debug(`${context}: ${error && error.code}`);
+      this.log.debug(`${context}: ${error?.code}`);
       return;
     }
-    this.log[level](`${context}: ${(error && error.message) || error}`);
-    error && error.response && this.log[level](JSON.stringify(error.response.data));
+    this.log[level](`${context}: ${error?.message || String(error)}`);
+    if (error?.response) {
+      this.log[level](JSON.stringify(error.response.data));
+    }
   }
 
-  async sleep(ms) {
-    // timers/promises instead of this.delay(): must also work while the adapter is unloading
+  /**
+   * Waits without the adapter timer: must also work while the adapter is unloading.
+   *
+   * @param ms milliseconds
+   */
+  private async sleep(ms: number): Promise<void> {
     await wait(ms);
   }
-  hashedAPIKey() {
+
+  /**
+   * Builds the api_token header: SHA256(token + timestamp) + timestamp.
+   *
+   * @returns token for one request
+   */
+  readonly hashedAPIKey = (): string => {
     //api_key = SHA256(token + timestamp) + timestamp
     const timestamp = Date.now();
     const hash = crypto
@@ -1087,9 +1123,12 @@ class Tedee extends utils.Adapter {
       .update(this.config.token + timestamp)
       .digest('hex');
     return hash + timestamp;
-  }
+  };
 
-  async updateDevices() {
+  /**
+   * Backup poll of all locks (the webhooks deliver changes right away).
+   */
+  private async updateDevices(): Promise<void> {
     if (Date.now() - (this.lastBridgeInfo || 0) > 60 * 60 * 1000) {
       await this.updateBridgeInfo();
     }
@@ -1103,7 +1142,7 @@ class Tedee extends utils.Adapter {
     })
       .then(async (res) => {
         this.log.debug(JSON.stringify(res.data));
-        for (const device of res.data) {
+        for (const device of res.data as BridgeDevice[]) {
           const id = device.id.toString().replace(this.FORBIDDEN_CHARS, '_');
           await this.writeDevice(id, device);
         }
@@ -1112,14 +1151,14 @@ class Tedee extends utils.Adapter {
           await this.pinManager.updateActive();
         }
       })
-      .catch((error) => {
+      .catch((error: AxiosError) => {
         //check for socket hangup
         if (error.code === 'ECONNRESET') {
           this.log.info('Bridge is busy. Cannot handle more requests');
           return;
         }
         if (error.response && error.response.status === 401) {
-          // @KI_HINWEIS: the token contains a timestamp. Right after a restart the clock of the
+          // the token contains a timestamp. Right after a restart the clock of the
           // bridge is not set yet and it rejects one or two polls. Only a lasting 401 means a wrong token.
           this.tokenErrors = (this.tokenErrors || 0) + 1;
           if (this.tokenErrors < 3) {
@@ -1139,9 +1178,9 @@ class Tedee extends utils.Adapter {
   /**
    * Is called when adapter shuts down - callback has to be called under any circumstances!
    *
-   * @param {() => void} callback callback of js-controller, must be called in any case
+   * @param callback callback of js-controller, must be called in any case
    */
-  async onUnload(callback) {
+  private async onUnload(callback: () => void): Promise<void> {
     try {
       this.isUnloading = true;
       this.refreshTimeout && this.clearTimeout(this.refreshTimeout);
@@ -1155,7 +1194,7 @@ class Tedee extends utils.Adapter {
         // open keep-alive connections of the bridge would keep the process alive until it is killed
         this.webhookServer.closeAllConnections();
       }
-      this.setState('info.connection', false, true);
+      await this.setState('info.connection', false, true);
       callback();
     } catch {
       callback();
@@ -1165,10 +1204,10 @@ class Tedee extends utils.Adapter {
   /**
    * Is called if a subscribed state changes
    *
-   * @param {string} id id of the changed state
-   * @param {ioBroker.State | null | undefined} state new state, null if deleted
+   * @param id id of the changed state
+   * @param state new state, null if deleted
    */
-  async onStateChange(id, state) {
+  private async onStateChange(id: string, state: ioBroker.State | null | undefined): Promise<void> {
     if (!state || state.ack) {
       return;
     }
@@ -1183,7 +1222,7 @@ class Tedee extends utils.Adapter {
     if (parts[3] !== 'remote') {
       return;
     }
-    let command;
+    let command: 'lock' | 'unlock' | 'pull';
     let mode = 0;
     switch (parts[4]) {
       case 'refresh':
@@ -1208,8 +1247,7 @@ class Tedee extends utils.Adapter {
       default:
         return;
     }
-    /** @type {Record<string, string>} */
-    const headers = {
+    const headers: Record<string, string> = {
       accept: '*/*',
       api_token: this.hashedAPIKey(),
     };
@@ -1230,26 +1268,26 @@ class Tedee extends utils.Adapter {
       url: url,
       headers: headers,
       priority: true,
-      // @KI_HINWEIS: a lock command is repeated after 503 and, for lock/unlock, after a reset
+      // a lock command is repeated after 503 and, for lock/unlock, after a reset
       // connection (ECONNRESET): Bridge API 1.20 says the busy bridge "answers a new one with 503 …
       // or resets a waiting connection. Retry after a short delay in both cases." Lock and unlock
       // twice leave the same state; pull is not repeated after a reset, a second pull would open the
       // door again. Other errors (405, 406, timeout) do not prove that the motor did not move.
-      'axios-retry': {
+      retryPolicy: {
         retries: 3,
-        retryCondition: (error) =>
+        retryCondition: (error: AxiosError) =>
           (!!error.response && error.response.status === 503) ||
           (command !== 'pull' && !error.response && error.code === 'ECONNRESET'),
         retryDelay: () => 1000,
       },
     })
       .then((res) => {
-        // @KI_HINWEIS: the bridge answers lock commands with 204 and an empty body,
+        // the bridge answers lock commands with 204 and an empty body,
         // logging res.data at info level only produced a line with "".
         this.log.info(`Command ${command} sent to lock ${deviceId}`);
         this.log.debug(`Bridge response ${res.status}: ${JSON.stringify(res.data)}`);
       })
-      .catch((error) => {
+      .catch((error: AxiosError) => {
         if (isUnreachable(error)) {
           // the user waits for the door, so every lost command is reported
           this.log.warn(`Command ${command} for lock ${deviceId} not sent: bridge not reachable`);
@@ -1273,18 +1311,15 @@ class Tedee extends utils.Adapter {
     // the result arrives by webhook, the poll is only a backup if a webhook got lost
     this.refreshTimeout && this.clearTimeout(this.refreshTimeout);
     this.refreshTimeout = this.setTimeout(() => {
-      this.updateDevices();
+      void this.updateDevices();
     }, 10 * 1000);
   }
 }
 
 if (require.main !== module) {
   // Export the constructor in compact mode
-  /**
-   * @param {Partial<utils.AdapterOptions>} [options] adapter options
-   */
-  module.exports = (options) => new Tedee(options);
+  module.exports = (options: Partial<utils.AdapterOptions> | undefined) => new Tedee(options);
 } else {
   // otherwise start the instance directly
-  new Tedee();
+  (() => new Tedee())();
 }

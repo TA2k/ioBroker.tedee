@@ -1,11 +1,11 @@
-'use strict';
-
-/**
- * @typedef {object} QueueJob
- * @property {() => Promise<unknown>} fn starts the request
- * @property {(value: unknown) => void} resolve resolves the caller's promise
- * @property {(reason: unknown) => void} reject rejects the caller's promise
- */
+interface QueueJob {
+  /** starts the request */
+  fn: () => Promise<unknown>;
+  /** resolves the caller's promise */
+  resolve: (value: unknown) => void;
+  /** rejects the caller's promise */
+  reject: (reason: unknown) => void;
+}
 
 /**
  * Runs requests to the Tedee Bridge strictly one after another.
@@ -15,34 +15,21 @@
  * Commands of the user (lock, unlock, pull) are put in front of background requests
  * (polling, PIN lists), so they never wait behind a long PIN list.
  */
-class RequestQueue {
-  /**
-   * Creates an empty queue.
-   */
-  constructor() {
-    /** @type {QueueJob[]} */
-    this.high = [];
-    /** @type {QueueJob[]} */
-    this.normal = [];
-    this.running = false;
-  }
+export class RequestQueue {
+  private readonly high: QueueJob[] = [];
+  private readonly normal: QueueJob[] = [];
+  private running = false;
 
   /**
    * Adds a request to the queue.
    *
-   * @template T
-   * @param {() => Promise<T>} fn starts the request
-   * @param {boolean} [priority] true: run before all waiting background requests
-   * @returns {Promise<T>} result of fn
+   * @param fn starts the request
+   * @param priority true: run before all waiting background requests
+   * @returns result of fn
    */
-  run(fn, priority) {
-    return new Promise((resolve, reject) => {
-      /** @type {QueueJob} */
-      const job = {
-        fn,
-        resolve: (value) => resolve(/** @type {T} */ (value)),
-        reject,
-      };
+  run<T>(fn: () => Promise<T>, priority?: boolean): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const job: QueueJob = { fn, resolve: (value) => resolve(value as T), reject };
       (priority ? this.high : this.normal).push(job);
       this.next();
     });
@@ -51,7 +38,7 @@ class RequestQueue {
   /**
    * Starts the next waiting request if none is running.
    */
-  next() {
+  private next(): void {
     if (this.running) {
       return;
     }
@@ -72,11 +59,9 @@ class RequestQueue {
   /**
    * Number of waiting (not yet started) requests.
    *
-   * @returns {number} waiting requests
+   * @returns waiting requests
    */
-  get size() {
+  get size(): number {
     return this.high.length + this.normal.length;
   }
 }
-
-module.exports = { RequestQueue };

@@ -1,30 +1,36 @@
-'use strict';
-
-/**
+/*
  * Object definitions for the data of the Tedee Bridge API (v1.0, bridge firmware 2.2).
  *
  * Roles follow https://github.com/ioBroker/ioBroker.docs/blob/master/docs/en/dev/stateroles.md
  * and the "lock" template of the ioBroker type-detector.
- *
- * @typedef {object} FieldDef
- * @property {string} name object name
- * @property {ioBroker.CommonType} type common.type
- * @property {string} role common.role
- * @property {string} [unit] common.unit
- * @property {Record<number, string>} [states] value -> text
- * @property {(value: unknown) => ioBroker.StateValue} [convert] converts the API value
  */
+
+/** Definition of a state written from API data */
+export interface FieldDef {
+  /** object name */
+  name: string;
+  /** common.type */
+  type: ioBroker.CommonType;
+  /** common.role */
+  role: string;
+  /** common.unit */
+  unit?: string;
+  /** value -> text */
+  states?: Record<number, string>;
+  /** converts the API value */
+  convert?: (value: unknown) => ioBroker.StateValue;
+}
 
 /**
  * The bridge sends booleans as 0/1.
  *
- * @param {unknown} value API value
- * @returns {boolean} converted value
+ * @param value API value
+ * @returns converted value
  */
-const toBool = (value) => value === true || value === 1 || value === '1';
+export const toBool = (value: unknown): boolean => value === true || value === 1 || value === '1';
 
 /** Lock states of GET /lock and the lock-status-changed webhook */
-const LOCK_STATES = {
+export const LOCK_STATES: Record<number, string> = {
   0: 'Uncalibrated',
   1: 'Calibrating',
   2: 'Unlocked',
@@ -40,7 +46,7 @@ const LOCK_STATES = {
 };
 
 /** Device types (Tedee API doc "Device type"; 10 = Keypad PRO, also seen on real hardware) */
-const DEVICE_TYPES = {
+export const DEVICE_TYPES: Record<number, string> = {
   1: 'Bridge',
   2: 'Lock PRO',
   3: 'Keypad',
@@ -52,7 +58,7 @@ const DEVICE_TYPES = {
 };
 
 /** Door sensor state */
-const DOOR_STATES = {
+export const DOOR_STATES: Record<number, string> = {
   0: 'Not paired',
   1: 'Disconnected',
   2: 'Opened',
@@ -60,8 +66,8 @@ const DOOR_STATES = {
   4: 'Uncalibrated',
 };
 
-/** @type {Record<string, FieldDef>} fields of a lock (GET /lock and webhooks) */
-const DEVICE_FIELDS = {
+/** fields of a lock (GET /lock and webhooks) */
+export const DEVICE_FIELDS: Record<string, FieldDef> = {
   name: { name: 'Name', type: 'string', role: 'info.name' },
   type: { name: 'Device type', type: 'number', role: 'value', states: DEVICE_TYPES },
   id: { name: 'Device id', type: 'number', role: 'value' },
@@ -77,8 +83,8 @@ const DEVICE_FIELDS = {
   isCharging: { name: 'Charging', type: 'boolean', role: 'indicator', convert: toBool },
 };
 
-/** @type {Record<string, FieldDef>} channel deviceSettings of a lock */
-const SETTINGS_FIELDS = {
+/** channel deviceSettings of a lock */
+export const SETTINGS_FIELDS: Record<string, FieldDef> = {
   autoLockEnabled: { name: 'Auto lock', type: 'boolean', role: 'indicator', convert: toBool },
   autoLockDelay: { name: 'Auto lock delay', type: 'number', role: 'value', unit: 's' },
   autoLockImplicitEnabled: {
@@ -97,8 +103,8 @@ const SETTINGS_FIELDS = {
   buttonUnlockEnabled: { name: 'Unlock with the button', type: 'boolean', role: 'indicator', convert: toBool },
 };
 
-/** @type {Record<string, FieldDef>} fields of GET /bridge and the backend-connection-changed webhook */
-const BRIDGE_FIELDS = {
+/** fields of GET /bridge and the backend-connection-changed webhook */
+export const BRIDGE_FIELDS: Record<string, FieldDef> = {
   name: { name: 'Name', type: 'string', role: 'info.name' },
   serialNumber: { name: 'Serial number', type: 'string', role: 'info.serial' },
   ssid: { name: 'WiFi network', type: 'string', role: 'text' },
@@ -112,22 +118,22 @@ const BRIDGE_FIELDS = {
  * Webhook keys that only address the device or belong to lastAction.
  * `source` and `user_id` are evaluated in the channel lastAction.
  */
-const IGNORED_KEYS = new Set(['deviceId', 'deviceType', 'source', 'user_id']);
+export const IGNORED_KEYS = new Set(['deviceId', 'deviceType', 'source', 'user_id']);
 
 /**
  * Objects of older versions that are replaced by this definition (removed on start).
  * `remote.lock` had the inverse meaning of the ioBroker role `switch.lock`, see `remote.open`.
  */
-const OBSOLETE_STATES = ['remote.lock', 'source', 'user_id', 'deviceId', 'deviceType'];
+export const OBSOLETE_STATES = ['remote.lock', 'source', 'user_id', 'deviceId', 'deviceType'];
 
 /**
  * Generic definition for fields the adapter does not know yet (newer bridge firmware).
  *
- * @param {string} key API key
- * @param {unknown} value API value
- * @returns {FieldDef | null} definition or null for objects/arrays
+ * @param key API key
+ * @param value API value
+ * @returns definition or null for objects/arrays
  */
-function genericField(key, value) {
+export function genericField(key: string, value: unknown): FieldDef | null {
   if (typeof value === 'number') {
     return { name: key, type: 'number', role: 'value' };
   }
@@ -139,15 +145,3 @@ function genericField(key, value) {
   }
   return null;
 }
-
-module.exports = {
-  toBool,
-  LOCK_STATES,
-  DEVICE_TYPES,
-  DEVICE_FIELDS,
-  SETTINGS_FIELDS,
-  BRIDGE_FIELDS,
-  IGNORED_KEYS,
-  OBSOLETE_STATES,
-  genericField,
-};

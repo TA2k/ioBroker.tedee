@@ -1,0 +1,7 @@
+{
+  "version": 3,
+  "sources": ["../../src/lib/bridgeStatus.ts"],
+  "sourcesContent": ["/**\n * Network errors after which the bridge does not answer at all: wrong IP address\n * (e.g. changed by DHCP), bridge without power or WiFi, local API switched off.\n * Other errors (HTTP status, ECONNRESET) come from a reachable bridge.\n */\nexport const UNREACHABLE_CODES = new Set([\n  'ECONNREFUSED',\n  'EHOSTUNREACH',\n  'ENETUNREACH',\n  'EHOSTDOWN',\n  'ETIMEDOUT',\n  'ECONNABORTED',\n  'ENOTFOUND',\n  'EAI_AGAIN',\n  'EADDRNOTAVAIL',\n]);\n\n/**\n * Checks whether a request failed because the bridge could not be reached.\n *\n * @param error error of a request (axios error)\n * @returns true: no answer from the bridge\n */\nexport function isUnreachable(error: unknown): boolean {\n  if (!error || typeof error !== 'object') {\n    return false;\n  }\n  const { response, code } = error as { response?: unknown; code?: string };\n  return !response && !!code && UNREACHABLE_CODES.has(code);\n}\n"],
+  "mappings": ";;;;;;;;;;;;;;;;;;AAAA;AAAA;AAAA;AAAA;AAAA;AAAA;AAKO,MAAM,oBAAoB,oBAAI,IAAI;AAAA,EACvC;AAAA,EACA;AAAA,EACA;AAAA,EACA;AAAA,EACA;AAAA,EACA;AAAA,EACA;AAAA,EACA;AAAA,EACA;AACF,CAAC;AAQM,SAAS,cAAc,OAAyB;AACrD,MAAI,CAAC,SAAS,OAAO,UAAU,UAAU;AACvC,WAAO;AAAA,EACT;AACA,QAAM,EAAE,UAAU,KAAK,IAAI;AAC3B,SAAO,CAAC,YAAY,CAAC,CAAC,QAAQ,kBAAkB,IAAI,IAAI;AAC1D;",
+  "names": []
+}

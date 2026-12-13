@@ -1,7 +1,5 @@
-'use strict';
-
-const { expect } = require('chai');
-const { describeBleError } = require('./lib/bleError');
+import { expect } from 'chai';
+import { describeBleError } from './bleError';
 
 describe('bleError => describeBleError', () => {
   it('translates known error codes', () => {

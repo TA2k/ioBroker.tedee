@@ -1,10 +1,8 @@
-'use strict';
-
 /**
  * Result codes the lock reports via BLE when it refuses a command. The bridge returns them
  * with HTTP 406 as { "error-code": n, "error-description": "NAME" } (documented in Bridge API 1.21).
  */
-const BLE_ERRORS = {
+export const BLE_ERRORS: Record<number, string> = {
   1: 'invalid command parameters',
   2: 'refused, e.g. the lock is already in this position or the PIN already exists',
   3: 'lock is busy (e.g. moving), please try again',
@@ -23,14 +21,14 @@ const BLE_ERRORS = {
 /**
  * Returns a readable text for the error body of a 406 answer.
  *
- * @param {unknown} data response body of the bridge
- * @returns {string} readable reason, empty if the body has no usable information
+ * @param data response body of the bridge
+ * @returns readable reason, empty if the body has no usable information
  */
-function describeBleError(data) {
+export function describeBleError(data: unknown): string {
   if (!data || typeof data !== 'object') {
     return '';
   }
-  const body = /** @type {{ 'error-code'?: unknown, 'error-description'?: unknown }} */ (data);
+  const body = data as { 'error-code'?: unknown; 'error-description'?: unknown };
   const code = body['error-code'];
   if (typeof code === 'number' && BLE_ERRORS[code]) {
     return BLE_ERRORS[code];
@@ -38,5 +36,3 @@ function describeBleError(data) {
   const description = body['error-description'];
   return typeof description === 'string' && description ? description : '';
 }
-
-module.exports = { BLE_ERRORS, describeBleError };

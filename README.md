@@ -325,6 +325,7 @@ Webhooks: the adapter starts a small web server (port 29170 or the next free por
 -->
 ### **WORK IN PROGRESS**
 
+- (Schimi1983) Source code converted to TypeScript (no change for users)
 - (Schimi1983) A command refused by the lock (e.g. already locked, lock busy, pull spring switched off) is logged as one clear warning instead of two error lines (Bridge API 1.21)
 
 ### 1.0.5 (2026-12-04)

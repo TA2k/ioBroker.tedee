@@ -21,11 +21,4 @@ export default [
       '**/adapter-config.d.ts',
     ],
   },
-  {
-    // plain JavaScript: JSDoc @type annotations are the type information for tsc (npm run check)
-    files: ['**/*.js'],
-    rules: {
-      'jsdoc/check-tag-names': ['warn', { typed: false }],
-    },
-  },
 ];
