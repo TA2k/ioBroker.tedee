@@ -60,7 +60,8 @@ States (tedee.0.<lockId>.*):
 - remote.open: true UNLOCKS the door, false locks it; it also shows the position (true = unlocked).
   remote.unlock: UNLOCKS with a mode: 0 normal, 2 force, 3 without pull spring, 4 unlock or pull.
   remote.pull: true pulls the latch: the door OPENS. remote.refresh: true reads the lock now.
-  Write them with ack false; the new state arrives within seconds; a failure is only logged.
+  Write them with ack false; the new state arrives within seconds. After a failure the reason
+  is only in the log and remote.open returns to the last known position.
 - pins.list (JSON, as getPins), pins.count, pins.<pinId>.alias / active / validFrom / validTo / dayStart / dayEnd /
   weekdaysText (no codes), pins.refresh (true: read again), pins.<pinId>.delete (true DELETES that PIN on the lock).
 - info.connection: the bridge is reachable; the bridge itself is the device tedee.0.bridge.

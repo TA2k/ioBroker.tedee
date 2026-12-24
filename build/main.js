@@ -36,8 +36,10 @@ var import_requestQueue = require("./lib/requestQueue");
 var import_retry = require("./lib/retry");
 const OPEN_STATES = [2, 3, 7, 8, 255];
 const LOCKED_STATE = 6;
+const MOVING_STATES = [4, 5];
 class Tedee extends utils.Adapter {
-  deviceArray = [];
+  /** devices of GET /lock whose objects were set up in this run */
+  setupDone = /* @__PURE__ */ new Set();
   userAgent;
   apiVersion = "v1.0";
   /** objects created/updated in this adapter run */
@@ -60,6 +62,14 @@ class Tedee extends utils.Adapter {
   callbackHost;
   webhookPort;
   webhookServer;
+  /** true: the bridge accepted the webhook, false: it is registered again after the next poll */
+  webhookRegistered = false;
+  /** running registration */
+  registering = null;
+  /** the failed registration was reported, repetitions only log at debug level */
+  webhookErrorLogged = false;
+  /** the PIN lists of the locks known at start are loaded by the PIN manager itself */
+  pinManagerStarted = false;
   /** time of the first webhook of this run */
   firstWebhook;
   /**
@@ -88,6 +98,10 @@ class Tedee extends utils.Adapter {
   lastActionTime = {};
   /** last lock state reported by a webhook, per lock */
   lastLockState = {};
+  /** last position reported by the bridge per lock: true = open, false = locked */
+  lastOpen = {};
+  /** locks that accepted a remote.open command and have not reported the new position yet */
+  pendingOpen = /* @__PURE__ */ new Set();
   /**
    * @param options adapter options
    */
@@ -206,6 +220,7 @@ class Tedee extends utils.Adapter {
     await this.startWebhooks();
     this.scheduleUpdate();
     if (this.config.pinManagement) {
+      this.pinManagerStarted = true;
       this.pinManager.start().catch((e) => this.log.warn(`PIN management: ${e.message}`));
     } else {
       await this.removePinObjects();
@@ -363,30 +378,52 @@ class Tedee extends utils.Adapter {
         api_token: this.hashedAPIKey()
       }
     }).then(async (res) => {
-      var _a;
       this.log.debug(JSON.stringify(res.data));
       this.log.info(`Found ${res.data.length} devices`);
       for (const device of res.data) {
         const id = device.id.toString().replace(this.FORBIDDEN_CHARS, "_");
-        this.deviceArray.push(device);
-        await this.ensureDevice(
-          id,
-          device.name || `${import_objects.DEVICE_TYPES[(_a = device.type) != null ? _a : -1] || "Device"} ${id}`,
-          { type: device.type },
-          true
-        );
-        if (device.type === 2 || device.type === 4) {
-          await this.createRemoteObjects(id);
-          await this.createLastActionObjects(id);
-          if (this.config.pinManagement) {
-            this.pinManager.addLock(id);
-          } else if (this.config.loadPinAliases !== false) {
-            this.loadPinAliases(id).catch((e) => this.log.debug(`PIN list: ${String(e)}`));
-          }
-        }
+        await this.setupDevice(id, device);
         await this.writeDevice(id, device);
       }
     }).catch((error) => this.logRequestError(error, "Lock list"));
+  }
+  /**
+   * Creates the objects of a device once per run: at start, or with the first successful poll
+   * for a lock that was added later or could not be read at start.
+   *
+   * @param id device id
+   * @param device device of GET /lock
+   */
+  async setupDevice(id, device) {
+    var _a;
+    if (this.setupDone.has(id)) {
+      return;
+    }
+    this.setupDone.add(id);
+    try {
+      await this.ensureDevice(
+        id,
+        device.name || `${import_objects.DEVICE_TYPES[(_a = device.type) != null ? _a : -1] || "Device"} ${id}`,
+        { type: device.type },
+        true
+      );
+      if (device.type !== 2 && device.type !== 4) {
+        return;
+      }
+      await this.createRemoteObjects(id);
+      await this.createLastActionObjects(id);
+    } catch (error) {
+      this.setupDone.delete(id);
+      throw error;
+    }
+    if (this.config.pinManagement) {
+      this.pinManager.addLock(id);
+      if (this.pinManagerStarted) {
+        this.pinManager.load(id, true).catch((e) => this.log[(0, import_bridgeStatus.isUnreachable)(e) ? "debug" : "warn"](`PIN management ${id}: ${e.message}`));
+      }
+    } else if (this.config.loadPinAliases !== false) {
+      this.loadPinAliases(id).catch((e) => this.log.debug(`PIN list: ${String(e)}`));
+    }
   }
   /**
    * Removes objects of older adapter versions and converts locks/keypads from channel to device.
@@ -518,13 +555,28 @@ class Tedee extends utils.Adapter {
    */
   async writeDevice(id, data) {
     await this.writeFields(id, data, import_objects.DEVICE_FIELDS);
-    if (typeof data.state === "number" && this.knownObjects.has(`${id}.remote.open`)) {
-      if (OPEN_STATES.includes(data.state)) {
-        await this.setStateChangedAsync(`${id}.remote.open`, true, true);
-      } else if (data.state === LOCKED_STATE) {
-        await this.setStateChangedAsync(`${id}.remote.open`, false, true);
+    if (typeof data.state !== "number") {
+      return;
+    }
+    const open = OPEN_STATES.includes(data.state);
+    if (open || data.state === LOCKED_STATE) {
+      this.lastOpen[id] = open;
+      this.pendingOpen.delete(id);
+      if (this.knownObjects.has(`${id}.remote.open`)) {
+        await this.setStateChangedAsync(`${id}.remote.open`, open, true);
       }
     }
+  }
+  /**
+   * Sets remote.open back to the last position the lock reported. Otherwise the commanded value would
+   * stay after a failed command and the door would look locked although it is not.
+   *
+   * @param id device id
+   */
+  async restoreOpen(id) {
+    var _a;
+    this.pendingOpen.delete(id);
+    await this.setStateAsync(`${id}.remote.open`, (_a = this.lastOpen[id]) != null ? _a : null, true);
   }
   /**
    * Creates the command states of a lock.
@@ -588,10 +640,21 @@ class Tedee extends utils.Adapter {
     await this.registerWebhook();
   }
   /**
+   * Registers the webhook, a second call waits for the running registration.
+   */
+  registerWebhook() {
+    var _a;
+    (_a = this.registering) != null ? _a : this.registering = this.doRegisterWebhook().finally(() => {
+      this.registering = null;
+    });
+    return this.registering;
+  }
+  /**
    * Removes old registrations of this adapter and registers the webhook at the bridge.
    *
    */
-  async registerWebhook() {
+  async doRegisterWebhook() {
+    this.webhookRegistered = false;
     const host = this.callbackHost;
     const port = this.webhookPort;
     await this.cleanWebhooks();
@@ -599,6 +662,9 @@ class Tedee extends utils.Adapter {
       return;
     }
     await this.sleep(1500);
+    if (this.isUnloading) {
+      return;
+    }
     this.log.info(`Registering webhook http://${host}:${port}/webhook`);
     await this.requestClient({
       method: "post",
@@ -616,12 +682,19 @@ class Tedee extends utils.Adapter {
       }
     }).then((res) => {
       this.log.debug(JSON.stringify(res.data));
+      this.webhookRegistered = true;
+      this.webhookErrorLogged = false;
       this.log.info("Webhook registered");
     }).catch((error) => {
       if ((0, import_bridgeStatus.isUnreachable)(error)) {
         return;
       }
-      this.log.error("Couldn't register webhook. Please try to restart the adapter.");
+      if (this.webhookErrorLogged) {
+        this.log.debug(`Webhook registration: ${error.message}`);
+        return;
+      }
+      this.webhookErrorLogged = true;
+      this.log.error("Couldn't register webhook. The adapter tries again after the next successful update.");
       this.logRequestError(error, "Webhook registration");
     });
   }
@@ -947,7 +1020,7 @@ class Tedee extends utils.Adapter {
       return;
     }
     this.recovering = (async () => {
-      if (this.deviceArray.length === 0) {
+      if (this.setupDone.size === 0) {
         await this.getDeviceList();
       }
       if (this.webhookServer) {
@@ -1015,9 +1088,16 @@ class Tedee extends utils.Adapter {
       this.log.debug(JSON.stringify(res.data));
       for (const device of res.data) {
         const id = device.id.toString().replace(this.FORBIDDEN_CHARS, "_");
+        await this.setupDevice(id, device);
         await this.writeDevice(id, device);
+        if (this.pendingOpen.has(id) && !MOVING_STATES.includes(Number(device.state))) {
+          await this.restoreOpen(id);
+        }
       }
       this.tokenErrors = 0;
+      if (this.webhookServer && !this.webhookRegistered && !this.recovering && !this.isUnloading) {
+        await this.registerWebhook();
+      }
       if (this.config.pinManagement) {
         await this.pinManager.updateActive();
       }
@@ -1079,6 +1159,9 @@ class Tedee extends utils.Adapter {
       if (this.config.pinManagement) {
         await this.pinManager.handleStateChange(deviceId, parts.slice(4));
       }
+      if (await this.getObjectAsync(id)) {
+        await this.setStateAsync(id, state.val, true);
+      }
       return;
     }
     if (parts[3] !== "remote") {
@@ -1091,6 +1174,7 @@ class Tedee extends utils.Adapter {
         if (state.val) {
           await this.updateDevices();
         }
+        await this.setStateAsync(id, state.val, true);
         return;
       case "open":
         command = state.val ? "unlock" : "lock";
@@ -1101,6 +1185,7 @@ class Tedee extends utils.Adapter {
         break;
       case "pull":
         if (!state.val) {
+          await this.setStateAsync(id, state.val, true);
           return;
         }
         command = "pull";
@@ -1115,6 +1200,7 @@ class Tedee extends utils.Adapter {
     if (command === "unlock") {
       if (![0, 2, 3, 4].includes(mode)) {
         this.log.warn(`Invalid unlock mode ${mode}. Allowed: 0, 2, 3, 4`);
+        await this.setStateAsync(id, 0, true);
         return;
       }
       if (mode !== 0) {
@@ -1123,7 +1209,7 @@ class Tedee extends utils.Adapter {
     }
     const url = `http://${this.config.bridgeip}/${this.apiVersion}/lock/${deviceId}/${command}`;
     this.log.debug(`Sending url: ${url}`);
-    await this.requestClient({
+    const sent = await this.requestClient({
       method: "POST",
       url,
       headers,
@@ -1141,25 +1227,34 @@ class Tedee extends utils.Adapter {
     }).then((res) => {
       this.log.info(`Command ${command} sent to lock ${deviceId}`);
       this.log.debug(`Bridge response ${res.status}: ${JSON.stringify(res.data)}`);
+      return true;
     }).catch((error) => {
       if ((0, import_bridgeStatus.isUnreachable)(error)) {
         this.log.warn(`Command ${command} for lock ${deviceId} not sent: bridge not reachable`);
-        return;
+        return false;
       }
       if (!error.response && error.code === "ECONNRESET") {
         this.log.warn(
           `Command ${command} for lock ${deviceId} failed: connection reset by the busy bridge, please try again`
         );
-        return;
+        return false;
       }
       if (error.response && error.response.status === 406) {
         const reason = (0, import_bleError.describeBleError)(error.response.data);
         this.log.warn(`Command ${command} for lock ${deviceId} refused by the lock${reason ? `: ${reason}` : ""}`);
         this.log.debug(`Bridge response 406: ${JSON.stringify(error.response.data)}`);
-        return;
+        return false;
       }
       this.logRequestError(error, `Command ${command} for lock ${deviceId}`);
+      return false;
     });
+    if (parts[4] !== "open") {
+      await this.setStateAsync(id, parts[4] === "unlock" ? mode : state.val, true);
+    } else if (sent) {
+      this.pendingOpen.add(deviceId);
+    } else {
+      await this.restoreOpen(deviceId);
+    }
     this.refreshTimeout && this.clearTimeout(this.refreshTimeout);
     this.refreshTimeout = this.setTimeout(() => {
       void this.updateDevices();

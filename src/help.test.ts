@@ -12,7 +12,8 @@ import { COMMANDS, HELP } from './lib/help';
  * @returns source
  */
 function slice(file: string, from: string, to: string): string {
-  const source = fs.readFileSync(path.join(__dirname, file), 'utf8');
+  // git checks the files out with CRLF on Windows
+  const source = fs.readFileSync(path.join(__dirname, file), 'utf8').replace(/\r\n/g, '\n');
   const start = source.indexOf(from);
   const end = source.indexOf(to, start);
   expect(start, from).to.be.greaterThan(0);
