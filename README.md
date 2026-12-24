@@ -323,7 +323,7 @@ Webhooks: the adapter starts a small web server (port 29170 or the next free por
     Placeholder for the next version (at the beginning of the line):
     ### **WORK IN PROGRESS**
 -->
-### **WORK IN PROGRESS**
+### 1.0.7 (2026-12-24)
 
 - (Schimi1983) Updated axios to fix known security issues
 - (Schimi1983) Fix: after a failed command `remote.open` shows the last known position again, before the door could look locked although it was not
